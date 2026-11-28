@@ -607,8 +607,11 @@ class LessonsConfig:
     learn_rules: bool = True
     auto_apply: bool = True  # validated rules switch on by themselves (paper and live); false: shown only
     relearn_hours: float = 6.0
-    min_trades: int = 40  # finished trades with entry data before any rule is learned
-    holdout_share: float = 0.3  # newest share of trades kept out of learning, to test each rule on
+    min_trades: int = 60  # finished trades with entry data before any rule is learned
+    # Trades by time: learning (the oldest), validation (holdout_share: each rule's one pass/fail test), final
+    # (final_share, the newest: used for no decision, only to measure the rules that passed). 0 = no final period.
+    holdout_share: float = 0.25
+    final_share: float = 0.2
     min_matched_train: int = 8
     min_matched_test: int = 4
     max_match_share: float = 0.4  # a rule may not match more than this share of trades (it would stop trading)
@@ -937,8 +940,11 @@ class Config:
         if not lc.chains:
             raise ValueError("lowcap.chains must contain at least one chain")
         ls = self.lessons
-        if not 0 < ls.holdout_share < 1 or not 0 < ls.max_match_share <= 1:
-            raise ValueError("lessons.holdout_share must be in (0, 1) and lessons.max_match_share in (0, 1]")
+        if not 0 < ls.holdout_share < 1 or not 0 <= ls.final_share < 1 or ls.holdout_share + ls.final_share > 0.7:
+            raise ValueError("lessons.holdout_share must be in (0, 1), final_share in [0, 1), and together at most 0.7 "
+                             "(the learning period needs the rest)")
+        if not 0 < ls.max_match_share <= 1:
+            raise ValueError("lessons.max_match_share must be in (0, 1]")
         if ls.min_trades < 10 or ls.min_matched_train < 3 or ls.min_matched_test < 2 or ls.max_active < 0:
             raise ValueError("lessons.min_trades >= 10, min_matched_train >= 3, min_matched_test >= 2, max_active >= 0")
         if ls.skip_below_pct > 0 or ls.min_gap_pct < 0 or ls.expiry_days <= 0 or ls.relearn_hours <= 0:

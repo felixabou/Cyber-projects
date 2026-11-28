@@ -50,13 +50,17 @@ def test_identities_from_links():
 
 
 # -- learned rules ---------------------------------------------------------------------------------------------------
-def history(n=80, seed=3, chase_loses_in_test=True):
-    """Trades whose late-pump entries (5m move >= 40%) lose; the rest win a little. Noise in every other feature."""
+LEARN_END, VALID_END = 44, 64  # 80 trades: learning 0-43, validation 44-63, final 64-79 (defaults 0.25 / 0.2)
+
+
+def history(n=80, seed=3, chase_loses_in_test=True, stop_at=LEARN_END / 80):
+    """Trades whose late-pump entries (5m move >= 40%) lose; the rest win a little. Noise in every other feature.
+    chase_loses_in_test=False: from stop_at on (the validation period), the late pumps stop losing."""
     rng = random.Random(seed)
     trips = []
     for i in range(n):
         chase = i % 4 == 0
-        in_test = i >= n * 0.7
+        in_test = i >= n * stop_at
         loses = chase and (chase_loses_in_test or not in_test)
         pct = rng.uniform(-60, -30) if loses else rng.uniform(-8, 25)
         entry = {"lane": "momentum", "chg_m5": str(rng.uniform(40, 80) if chase else rng.uniform(0, 15)),
@@ -75,8 +79,9 @@ def test_learns_the_losing_pattern_and_tests_it_on_trades_it_never_saw():
     best = rules[0]
     assert best.feature == "chg_m5" and best.op == ">=" and 10 <= best.threshold <= 80
     assert best.test_n >= 4 and best.test_avg < -15 and best.action == "skip"
-    assert "IN-SAMPLE" in best.stats_text() and "OUT-OF-SAMPLE" in best.stats_text()
-    assert "learned on the oldest 56, tested on the newest 24" in note and "passed" in note and "left out" not in note
+    assert "IN-SAMPLE" in best.stats_text() and "UNTOUCHED" in best.stats_text()
+    assert "learned on the oldest 44, validated on the next 20, final untouched period 16" in note
+    assert "left out" not in note and "passed." in note and "Final period (16 trades, untouched)" in note
 
 
 def test_a_pattern_that_stops_losing_on_the_newest_trades_is_not_learned():
@@ -249,7 +254,8 @@ def test_the_agent_skips_on_a_lesson_and_halves_on_a_rule(tmp_path):
 
 
 def test_lessons_config_is_validated():
-    for bad in ({"holdout_share": 0}, {"min_trades": 5}, {"skip_below_pct": 5}, {"weekly_post_hour_utc": 24}):
+    for bad in ({"holdout_share": 0}, {"min_trades": 5}, {"skip_below_pct": 5}, {"weekly_post_hour_utc": 24},
+                {"holdout_share": 0.4, "final_share": 0.4}, {"final_share": -0.1}):
         cfg = Config()
         for k, v in bad.items():
             setattr(cfg.lessons, k, v)
@@ -273,20 +279,43 @@ def test_the_lessons_command_reports_without_writing_the_agents_file(tmp_path, c
                    encoding="utf-8")
     cli.main(["-c", str(cfg), "lessons"])
     out = capsys.readouterr().out
-    assert "What went wrong" in out and "Learned rules: 1 on" in out and "OUT-OF-SAMPLE" in out
+    assert "What went wrong" in out and "Learned rules: 1 on" in out and "UNTOUCHED" in out
     assert not (tmp_path / "lessons.json").exists()
 
 
 
-def test_older_trades_still_open_when_the_holdout_begins_are_left_out_of_learning():
+def test_trades_still_open_when_the_next_period_begins_are_left_out():
     trips = history(80)
-    long_hold = trips[50]  # opened before the cut, closed a day later: inside the held-out period
-    long_hold.closed = long_hold.opened + timedelta(days=1)
-    train, test, purged = split(trips, 0.3)
-    assert purged == 1 and long_hold not in train and long_hold not in test
-    assert all(r.closed <= test[0].opened for r in train)
+    late_learn, late_valid = trips[40], trips[60]  # each closes a day later: inside the next period
+    late_learn.closed = late_learn.opened + timedelta(days=1)
+    late_valid.closed = late_valid.opened + timedelta(days=1)
+    p = split(trips, 0.25, 0.2)
+    assert (p.purged_learn, p.purged_validate) == (1, 1) and len(p.final) == 16
+    assert late_learn not in p.learn and late_valid not in p.validate
+    assert all(r.closed <= p.validate[0].opened for r in p.learn)
+    assert all(r.closed <= p.final[0].opened for r in p.validate)
     _, note = learn_rules(trips, LessonsConfig())
-    assert "1 older trade(s) left out: still open when the held-out trades began" in note
+    assert "1 learning trade(s) still open when validation began" in note
+    assert "1 validation trade(s) still open when the final period began" in note
+
+
+def test_the_final_period_decides_nothing():
+    """Whatever happens in the final period, the same rules pass with the same action and validation numbers; only
+    the final-period numbers change."""
+    base, _ = learn_rules(history(80), LessonsConfig())
+    flipped = history(80)
+    for r in flipped[VALID_END:]:
+        r.pnl = -r.pnl  # winners lose, losers win
+    moved, note = learn_rules(flipped, LessonsConfig())
+    same = lambda rs: [(r.id, r.action, r.train_n, r.test_n, round(r.test_saved, 6)) for r in rs]  # noqa: E731
+    assert same(base) == same(moved) and base
+    assert base[0].final_n == moved[0].final_n and base[0].final_lost < 0 < moved[0].final_lost
+
+
+def test_without_a_final_period_the_note_says_so():
+    rules, note = learn_rules(history(80), LessonsConfig(final_share=0.0))
+    assert rules and "final untouched period 0" in note and "No final period" in note
+    assert "final period" not in rules[0].stats_text()
 
 
 def test_the_held_out_trades_never_choose_a_rule_or_its_action():
@@ -294,7 +323,7 @@ def test_the_held_out_trades_never_choose_a_rule_or_its_action():
     not move the rule the learning trades chose: the old learner picked 43.4 here instead of 12.9."""
     base, _ = learn_rules(history(80), LessonsConfig())
     shifted = history(80)
-    for r in shifted[56:]:
+    for r in shifted[LEARN_END:]:
         if 13 <= float(r.entry["chg_m5"]) < 50:
             r.pnl = 0.3 * r.cost
     moved, _ = learn_rules(shifted, LessonsConfig())
@@ -305,7 +334,7 @@ def test_the_held_out_trades_never_choose_a_rule_or_its_action():
 def test_action_comes_from_the_learning_trades_not_the_holdout():
     trips = history(80)
     cut = int(round(80 * 0.7))
-    for r in trips[:cut]:  # learning-set losers lose only a little: average around -12%, so half size
+    for r in trips[:LEARN_END]:  # learning-period losers lose only a little: average around -12%, so half size
         if r.pnl < 0:
             r.pnl = -0.12 * r.cost
     rules, _ = learn_rules(trips, LessonsConfig())

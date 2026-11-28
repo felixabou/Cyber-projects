@@ -430,20 +430,30 @@ The track record above is about groups of coins. Lessons are about **our own tra
 
 3. **Learned rules.** The learner looks for an entry pattern our losing trades shared, for example "up 13%+ in the
    last 5 minutes" or "1h buy/sell ratio under 1.1". It tries each feature at a few thresholds, for all lanes and
-   per lane, and learns on the **oldest 70%** of trades, counting only those that had also **closed** before the
-   newest 30% began (an older trade still open then is left out: its result came during the held-out period). It
-   also has to match at least 8 learning trades, never more than 40% of them, and be at least 10 points worse than
-   the rest. Everything is chosen on the learning trades alone: each feature's threshold, skip or half size, which
-   of two overlapping rules stays, and the order. Only then does each chosen rule meet the **newest 30%**, once, pass
-   or fail: it is kept only if the trades it matches **also lost** there (at least 4 of them), so those numbers are
-   a fair estimate. Nothing is learned before 40 finished trades with entry data.
+   per lane. Your trades are split by time into three periods:
 
-   A kept rule switches on by itself (`lessons.auto_apply`, in paper and live). It **skips** matching coins when its
-   learning trades averaged below −15%, and **halves** their size otherwise. At most 3 rules are on at a time. Each
+   | Period | Share | Used for |
+   |---|---|---|
+   | Learning | the oldest ~55% | choosing each rule: its threshold, skip or half size, which of two overlapping rules stays, the order |
+   | Validation | the next 25% (`holdout_share`) | one pass/fail test per chosen rule: the trades it matches must **also have lost** (at least 4 of them) |
+   | Final | the newest 20% (`final_share`) | **no decision at all**: the rules that passed are only measured there |
+
+   A trade only counts in a period if it **closed** before the next period began; one still open then is left out
+   (its result came too late) and the report says how many. A rule must also match at least 8 learning trades,
+   never more than 40% of them, and be at least 10 points worse than the rest. Nothing is learned before 60 finished
+   trades with entry data.
+
+   Validation filters rules, and several rules share it, so the ones that pass tend to look better there than they
+   are. **The final-period numbers are the estimate to trust**: the report shows them for each rule, and for all the
+   passed rules together.
+
+   A rule that passed validation switches on by itself (`lessons.auto_apply`, in paper and live); the final period
+   doesn't decide that either. It **skips** matching coins when its learning trades averaged below −15%, and
+   **halves** their size otherwise. At most 3 rules are on at a time. Each
    expires after 14 days and is renewed only if it still holds up on the newer trades. A skip rule is retired early
    when the coins it skipped (followed in the scan log) averaged +5% or better in their first hour.
 
-Several rules are tested on the same newest trades (the report says how many), so one can pass by luck. That's why every rule has an expiry, a
+Several rules share the validation test (the report says how many), so one can pass by luck. That's why every rule has an expiry, a
 retirement check and the report shows both its in-sample and its out-of-sample numbers. **Lessons only ever skip a
 coin or make a buy smaller; they never remove or loosen a safety check.** Turn learned rules off with
 `lessons.auto_apply: false` (they're then shown only), or everything with `lessons.enabled: false`.

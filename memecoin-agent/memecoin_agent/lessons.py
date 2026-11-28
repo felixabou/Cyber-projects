@@ -20,8 +20,10 @@ Three parts, all fed by the files the agent already writes (trades.csv, entries.
    or "buy/sell ratio under 1.1". Rules are learned on the older trades: only those that had also closed before the
    newest holdout_share of trades began (an older trade still open then is left out, its outcome came too late).
    Everything about a rule is chosen there: its threshold, skip (its trades averaged below skip_below_pct) or half
-   size, which of two overlapping rules stays, and the order. Then each chosen rule meets the newest trades once,
-   pass or fail: it is kept only if the trades it matches ALSO lost there (out-of-sample).
+   size, which of two overlapping rules stays, and the order. Then each chosen rule meets the validation trades
+   once, pass or fail: it is kept only if the trades it matches ALSO lost there. The newest final_share of trades is
+   a final period no decision uses: the kept rules are only measured there, the honest estimate of what they do.
+   Each period only counts trades that closed before the next one began.
 
    Many candidate rules are tried, so some will pass by luck: that is why each needs the out-of-sample test, an
    expiry (expiry_days, then it must pass again on the newer data), and a retirement check (the coins a skip rule
@@ -242,7 +244,11 @@ class Rule:
     test_n: int = 0
     test_avg: float = 0.0  # matched trades' average % on the held-out newest trades (out-of-sample)
     test_rest: float = 0.0
-    test_saved: float = 0.0  # dollars the held-out matched trades lost (reported only: never used to choose)
+    test_saved: float = 0.0  # dollars the validation matches lost (the pass/fail test; never used to choose)
+    final_n: int | None = None  # the final period, used for no decision: None until measured
+    final_avg: float = 0.0
+    final_rest: float = 0.0
+    final_lost: float = 0.0
     status: str = "candidate"  # candidate / active / retired
     activated_at: str | None = None
     expires_at: str | None = None
@@ -273,9 +279,15 @@ class Rule:
         return v is not None and (v >= self.threshold if self.op == ">=" else v <= self.threshold)
 
     def stats_text(self) -> str:
-        return (f"learning set {self.train_n} trades avg {self.train_avg:+.1f}% vs {self.train_rest:+.1f}% for the rest "
-                f"(IN-SAMPLE); held-out {self.test_n} trades avg {self.test_avg:+.1f}% vs {self.test_rest:+.1f}% "
-                f"(OUT-OF-SAMPLE, ${-self.test_saved:,.2f} lost)")
+        text = (f"learning {self.train_n} trades avg {self.train_avg:+.1f}% vs {self.train_rest:+.1f}% for the rest "
+                f"(IN-SAMPLE); validation {self.test_n} trades avg {self.test_avg:+.1f}% vs {self.test_rest:+.1f}% "
+                f"(passed, ${-self.test_saved:,.2f} lost)")
+        if self.final_n is None:
+            return text
+        if not self.final_n:
+            return text + "; final period: no matching trades yet"
+        return text + (f"; final period {self.final_n} trades avg {self.final_avg:+.1f}% vs {self.final_rest:+.1f}% "
+                       f"(UNTOUCHED, ${-self.final_lost:,.2f} lost)")
 
 
 def _threshold(values: list[float], q: float) -> float:
@@ -284,31 +296,48 @@ def _threshold(values: list[float], q: float) -> float:
     return float(f"{x:.3g}")  # a readable number
 
 
-def split(trips: list[RoundTrip], holdout_share: float) -> tuple[list[RoundTrip], list[RoundTrip], int]:
-    """(learning set, held-out set, trades purged): the newest holdout_share of trades by open time are held out;
-    the learning set is the older trades that had also CLOSED before the first held-out trade opened. An older trade
-    still open then is purged: its outcome was only known during the held-out period."""
+@dataclass
+class Periods:
+    """Trades split by time: learning (oldest), validation (next), final (newest, untouched by any decision)."""
+    learn: list[RoundTrip]
+    validate: list[RoundTrip]
+    final: list[RoundTrip]
+    purged_learn: int = 0  # learning trades left out: still open when validation began
+    purged_validate: int = 0  # validation trades left out: still open when the final period began
+
+
+def split(trips: list[RoundTrip], validation_share: float, final_share: float = 0.0) -> Periods:
+    """The newest final_share of trades by open time is the final period; the validation_share before it, the
+    validation period; the rest, the learning period. A trade must also have CLOSED before the next period's first
+    trade opened, or it is left out: its result was only known during the later period."""
     usable = sorted(trips, key=lambda r: r.opened)
-    cut = int(round(len(usable) * (1 - holdout_share)))
-    test = usable[cut:]
-    if not test:
-        return usable, [], 0
-    start = test[0].opened
-    train = [r for r in usable[:cut] if r.closed is not None and r.closed <= start]
-    return train, test, cut - len(train)
+    n = len(usable)
+    f_cut = n - int(round(n * final_share))
+    v_cut = f_cut - int(round(n * validation_share))
+    learn, validate, final = usable[:v_cut], usable[v_cut:f_cut], usable[f_cut:]
+
+    def before(trades: list[RoundTrip], nxt: list[RoundTrip]) -> list[RoundTrip]:
+        if not nxt:
+            return trades
+        start = nxt[0].opened
+        return [r for r in trades if r.closed is not None and r.closed <= start]
+
+    kept_learn, kept_validate = before(learn, validate or final), before(validate, final)
+    return Periods(kept_learn, kept_validate, final, len(learn) - len(kept_learn), len(validate) - len(kept_validate))
 
 
 def learn_rules(trips: list[RoundTrip], cfg: LessonsConfig) -> tuple[list[Rule], str]:
-    """Rules that held up out-of-sample, best (by the learning set) first, and a one-line note on the data.
+    """Rules that held up out-of-sample, best (by the learning period) first, and a one-line note on the data.
 
-    Everything is chosen on the learning set alone: each feature's threshold, skip or half size, which of two
-    overlapping rules stays, and the order. The held-out trades are then used once per chosen rule, pass or fail,
-    and their numbers are only reported. So the held-out numbers are an honest estimate, except that several rules
-    are tested at once (the note says how many): some passes can still be luck."""
+    Three periods by time. Learning: everything about a rule is chosen there (threshold, skip or half size, which of
+    two overlapping rules stays, the order). Validation: each chosen rule is tested once, pass or fail; only rules
+    that pass can switch on. Final: the newest trades, used for no decision at all; the passed rules' numbers there
+    are the estimate to trust, since validation itself filtered rules (several share it, so some passes are luck)."""
     usable = [r for r in trips if r.closed is not None and r.cost > 0 and r.entry]
     if len(usable) < cfg.min_trades:
         return [], f"watching: {len(usable)} finished trades with entry data, rules start at {cfg.min_trades}"
-    train, test, purged = split(usable, cfg.holdout_share)
+    p = split(usable, cfg.holdout_share, cfg.final_share)
+    train = p.learn
     lanes = ["*"] + sorted({r.entry.get("lane") or "" for r in train} - {""})
     chosen: dict[tuple[str, str], Rule] = {}
     for lane in lanes:
@@ -324,19 +353,52 @@ def learn_rules(trips: list[RoundTrip], cfg: LessonsConfig) -> tuple[list[Rule],
             for op in ops:
                 for q in QUANTILES[op]:
                     rule = Rule(feat, op, _threshold(vals, q), lane)
-                    if _learn(rule, tr, cfg):  # the learning set's verdict only
+                    if _learn(rule, tr, cfg):  # the learning period's verdict only
                         key = (lane, feat)
                         if key not in chosen or rule.train_lost < chosen[key].train_lost:
                             chosen[key] = rule
     for (lane, feat), rule in list(chosen.items()):  # a lane rule the all-lanes rule already covers adds nothing
         if lane != "*" and ("*", feat) in chosen and chosen[("*", feat)].op == rule.op:
             del chosen[(lane, feat)]
-    tested = sorted(chosen.values(), key=lambda r: r.train_lost)  # most money the learning set's matches lost first
-    passed = [r for r in tested if _holdout(r, [t for t in test if r.lane == "*" or t.entry.get("lane") == r.lane], cfg)]
-    note = (f"{len(usable)} finished trades: learned on the oldest {len(train)}"
-            + (f" ({purged} older trade(s) left out: still open when the held-out trades began)" if purged else "")
-            + f", tested on the newest {len(test)}; {len(tested)} rule(s) tested on them, {len(passed)} passed")
+    tested = sorted(chosen.values(), key=lambda r: r.train_lost)  # most money the learning matches lost first
+    in_lane = lambda r, trades: [t for t in trades if r.lane == "*" or t.entry.get("lane") == r.lane]  # noqa: E731
+    passed = [r for r in tested if _holdout(r, in_lane(r, p.validate), cfg)]
+    for r in passed if p.final else []:  # the final period: measured, never used to decide anything
+        _final(r, in_lane(r, p.final))
+    left = []
+    if p.purged_learn:
+        left.append(f"{p.purged_learn} learning trade(s) still open when validation began")
+    if p.purged_validate:
+        left.append(f"{p.purged_validate} validation trade(s) still open when the final period began")
+    note = (f"{len(usable)} finished trades: learned on the oldest {len(p.learn)}, validated on the next "
+            f"{len(p.validate)}, final untouched period {len(p.final)}"
+            + (f" (left out: {'; '.join(left)})" if left else "")
+            + f". {len(tested)} rule(s) validated, {len(passed)} passed. " + _final_summary(passed, p.final))
     return passed, note
+
+
+def _final(rule: Rule, final: list[RoundTrip]) -> None:
+    lane_of = lambda r: r.entry.get("lane") or ""  # noqa: E731
+    m = [r for r in final if rule.matches_row(r.entry, lane_of(r))]
+    rest = [r for r in final if r not in m]
+    rule.final_n, rule.final_avg, rule.final_rest = len(m), _mean([r.pct for r in m]), _mean([r.pct for r in rest])
+    rule.final_lost = sum(r.pnl for r in m)
+
+
+def _final_summary(rules: list[Rule], final: list[RoundTrip]) -> str:
+    """What the passed rules, all together, would have caught in the final period (one trade counted once)."""
+    if not final:
+        return "No final period (lessons.final_share: 0)."
+    if not rules:
+        return f"Final period: {len(final)} trades, no rule to measure."
+    lane_of = lambda r: r.entry.get("lane") or ""  # noqa: E731
+    hit = [t for t in final if any(r.matches_row(t.entry, lane_of(t)) for r in rules)]
+    rest = [t for t in final if t not in hit]
+    if not hit:
+        return f"Final period ({len(final)} trades, untouched): the passed rules matched none of them, so no estimate yet."
+    return (f"Final period ({len(final)} trades, untouched): the passed rules matched {len(hit)}, which averaged "
+            f"{_mean([t.pct for t in hit]):+.1f}% (${sum(t.pnl for t in hit):+,.2f}) vs {_mean([t.pct for t in rest]):+.1f}% "
+            f"for the other {len(rest)}" + (" (too few to say much)" if len(hit) < 5 else "") + ".")
 
 
 def _learn(rule: Rule, train: list[RoundTrip], cfg: LessonsConfig) -> bool:
@@ -643,9 +705,9 @@ class Lessons:
         for c in waiting[:3]:
             out.append(f"  passed, not on (max {self.cfg.max_active} on): {c.describe()}; {c.stats_text()}")
         out.append(f"  {self.note or 'not learned yet'}")
-        out.append("Each rule is chosen on the older trades only, then tested once on newer trades the learner never saw. "
-                   "Several rules share that test (count above), so a pass can still be luck; each expires unless it "
-                   "keeps holding up. Lessons only skip or shrink buys.")
+        out.append("Each rule is chosen on the oldest trades, must pass once on the next ones (validation), and is then "
+                   "measured on the newest trades, which no decision used: trust the final-period numbers most. Each "
+                   "rule expires unless it keeps holding up. Lessons only skip or shrink buys.")
         return out
 
     def _weekly(self, now: datetime) -> None:

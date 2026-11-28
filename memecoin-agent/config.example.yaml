@@ -113,8 +113,9 @@ lessons:                      # learning from our own trades (`memecoin-agent le
   ignore_deployers: ["0x3711cea4feade896c913c68f01eda97cb06d1a42"]  # launchpad factories (Pons), never blocked
   learn_rules: true
   auto_apply: true            # learned rules switch on by themselves, paper and live (false: shown only)
-  min_trades: 40              # finished trades before any rule is learned
-  holdout_share: 0.3          # newest 30% of trades are kept out of learning to test each rule on
+  min_trades: 60              # finished trades before any rule is learned
+  holdout_share: 0.25         # validation: the next 25% of trades, one pass/fail test per rule
+  final_share: 0.2            # final: the newest 20%, used for no decision, only to measure the rules (0 = none)
   max_active: 3
   expiry_days: 14             # then a rule must still hold up on the newer trades
   weekly_post: true           # "What I learned this week" to Discord, Mondays 01:00 UTC
