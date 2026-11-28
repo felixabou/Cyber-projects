@@ -10,16 +10,31 @@
   <script src="/static/app.js" defer></script>
 </head>
 <body>
-  <header class="topbar">
+<div class="app">
+  <aside class="rail">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true">◆</span>
+      <span class="brand-mark" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 16 16"><path d="M8 1l7 7-7 7-7-7z" fill="currentColor"/></svg></span>
       <span class="brand-name">memecoin-agent</span>
-      <span id="mode-badge" class="badge">—</span>
     </div>
+    <nav class="tabs" role="tablist" aria-label="Sections" aria-orientation="vertical">
+      <button role="tab" class="tab" data-tab="overview" aria-selected="true"><svg class="tab-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 14l4-5 3 3 6-7M3 17h14"/></svg><span>Overview</span></button>
+      <button role="tab" class="tab" data-tab="scanner" aria-selected="false"><svg class="tab-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="M13 13l4 4"/></svg><span>Scanner</span> <span id="tab-scanner-count" class="tab-count"></span></button>
+      <button role="tab" class="tab" data-tab="trade" aria-selected="false"><svg class="tab-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M10 7v6M7 10h6"/></svg><span>Trade</span></button>
+      <button role="tab" class="tab" data-tab="lanes" aria-selected="false"><svg class="tab-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="6" height="12" rx="1.5"/><rect x="11" y="4" width="6" height="12" rx="1.5"/></svg><span>Copy &amp; long-term</span></button>
+      <button role="tab" class="tab" data-tab="trades" aria-selected="false"><svg class="tab-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 7h11l-3-3M16 13H5l3 3"/></svg><span>Trades</span></button>
+      <button role="tab" class="tab" data-tab="activity" aria-selected="false"><svg class="tab-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5h10M5 10h10M5 15h6"/></svg><span>Activity</span></button>
+      <button role="tab" class="tab" data-tab="backtest" aria-selected="false"><svg class="tab-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16V9M8 16V5M12 16v-5M16 16V7"/></svg><span>Backtest</span></button>
+      <button role="tab" class="tab" data-tab="settings" aria-selected="false"><svg class="tab-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h8M15 6h1M4 14h1M8 14h8"/><circle cx="13.5" cy="6" r="1.8"/><circle cx="6.5" cy="14" r="1.8"/></svg><span>Settings</span></button>
+    </nav>
+  </aside>
+
+  <div class="main">
+  <header class="topbar">
+    <span id="mode-badge" class="badge">—</span>
     <div id="status-pill" class="status-pill" role="status" aria-live="polite">Connecting…</div>
     <div id="meta" class="meta"></div>
     <div class="actions">
-      <button id="btn-scan" class="btn" type="button" title="Run a discovery scan now (may open positions)">Scan now</button>
+      <button id="btn-scan" class="btn" type="button" title="Run a discovery scan now (may open positions)"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>Scan now</button>
       <button id="btn-pause" class="btn" type="button">Pause entries</button>
       <button id="btn-close-all" class="btn btn-danger" type="button">Close all</button>
       <button id="btn-theme" class="btn btn-icon" type="button" aria-label="Toggle theme" title="Theme">
@@ -30,32 +45,16 @@
 
   <div id="banner" class="banner" hidden></div>
 
-  <nav class="tabs" role="tablist" aria-label="Sections">
-    <button role="tab" class="tab" data-tab="overview" aria-selected="true">Overview</button>
-    <button role="tab" class="tab" data-tab="scanner" aria-selected="false">Scanner <span id="tab-scanner-count" class="tab-count"></span></button>
-    <button role="tab" class="tab" data-tab="trade" aria-selected="false">Trade</button>
-    <button role="tab" class="tab" data-tab="lanes" aria-selected="false">Copy &amp; long-term</button>
-    <button role="tab" class="tab" data-tab="trades" aria-selected="false">Trades</button>
-    <button role="tab" class="tab" data-tab="activity" aria-selected="false">Activity</button>
-    <button role="tab" class="tab" data-tab="backtest" aria-selected="false">Backtest</button>
-    <button role="tab" class="tab" data-tab="settings" aria-selected="false">Settings</button>
-  </nav>
-
   <main>
     <!-- Overview -->
     <section id="tab-overview" class="tab-panel" role="tabpanel">
-      <div class="hero-row">
-        <div class="hero card">
-          <div class="hero-label">Equity</div>
-          <div id="hero-value" class="hero-value">—</div>
-          <div id="hero-delta" class="hero-delta"></div>
-        </div>
-        <div id="tiles" class="tiles"></div>
-      </div>
-
-      <section class="card">
-        <div class="card-head">
-          <h2>Equity over time</h2>
+      <section class="card hero">
+        <div class="hero-top">
+          <div>
+            <div class="hero-label">Equity</div>
+            <div id="hero-value" class="hero-value">—</div>
+            <div id="hero-delta" class="hero-delta"></div>
+          </div>
           <div class="card-tools">
             <div class="segmented" id="chart-mode" role="group" aria-label="Chart style">
               <button type="button" data-mode="line" aria-pressed="true">Line</button>
@@ -70,19 +69,25 @@
             <button type="button" class="btn btn-small" id="equity-table-toggle" aria-pressed="false">Table</button>
           </div>
         </div>
-        <div id="equity-chart" class="chart"></div>
+        <div id="equity-chart" class="chart" aria-label="Equity over time"></div>
         <div id="equity-table" class="table-wrap" hidden></div>
+        <div id="tiles" class="tiles"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h2>Open positions</h2><span id="positions-count" class="muted"></span></div>
+        <div id="positions" class="table-wrap"></div>
+        <div id="larp-reasons"></div>
       </section>
 
       <div class="grid-2">
         <section class="card">
-          <div class="card-head"><h2>Open positions</h2><span id="positions-count" class="muted"></span></div>
-          <div id="positions" class="table-wrap"></div>
-          <div id="larp-reasons"></div>
-        </section>
-        <section class="card">
           <div class="card-head"><h2>Risk limits</h2></div>
           <div id="risk"></div>
+        </section>
+        <section class="card card-flush">
+          <div class="card-head"><h2>Live activity</h2><button type="button" class="btn btn-small" data-goto="activity">Full log →</button></div>
+          <div id="mini-feed" class="feed" aria-live="off"></div>
         </section>
       </div>
 
@@ -251,6 +256,8 @@
       <div id="settings" class="settings-grid"></div>
     </section>
   </main>
+  </div>
+</div>
 
   <dialog id="terminal" aria-labelledby="terminal-title">
     <div class="card-head">

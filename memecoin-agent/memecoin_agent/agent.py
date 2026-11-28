@@ -53,6 +53,7 @@ class Agent:
         kols: object | None = None,
         memeos: object | None = None,
         telemetry: object | None = None,
+        lessons: object | None = None,
     ) -> None:
         self.cfg = cfg
         self.market = market
@@ -91,6 +92,9 @@ class Agent:
         # earlier coins like a candidate did, from the scan log).
         self.regime = regime
         self.history = history
+        # lessons.Lessons: remembered bad actors (deployer, site, X account of coins that rugged us) and learned
+        # rules from our own losing trades. Only ever skips a coin or makes a buy smaller.
+        self.lessons = lessons
         # caller.Caller: every automatic buy posted to Discord as a call, then followed up.
         self.caller = caller
         # data.kols.KolTracker: which known traders bought each coin and how many already sold.
@@ -148,6 +152,12 @@ class Agent:
                     self.kols.poll()
                 except Exception as exc:
                     log.warning("KOL feed failed: %s", exc)
+            if self.lessons is not None:
+                try:
+                    self.lessons.tick(now)
+                    self.lessons.follow(now, self._fetch)  # price each skip and buy an hour after it was decided
+                except Exception as exc:
+                    log.warning("Lessons failed: %s", exc)
             scan_every = 1 if self.cfg.sniper.enabled else self.cfg.agent.scan_every_ticks
             if self.ticks % scan_every == 0:
                 self.scan_and_enter(now)
@@ -820,6 +830,18 @@ class Agent:
                     self._block(outcomes, ev, "history", reason, why, history=record.text() if record is not None else None)
                     log.info("Skip %s: %s", snap.symbol, why)
                     continue
+            lesson, lesson_note = 1.0, ""
+            if self.lessons is not None:
+                try:
+                    why, lesson, lesson_note = self.lessons.judge(snap, ev.lane, ev.score, now)
+                except Exception as exc:  # lessons are extra; never let them break a scan
+                    log.warning("Lessons failed for %s: %s", snap.symbol, exc)
+                    why, lesson, lesson_note = None, 1.0, ""
+                if why:
+                    self._block(outcomes, ev, "lessons", lesson_note or "lesson", why)
+                    log.info("Skip %s: %s", snap.symbol, why)
+                    continue
+                lesson = min(lesson, 1.0)  # a lesson can only make a buy smaller
             size = self.risk.position_size_usd(self.pf, self.executor.available_usd(self.pf))
             if size <= 0:
                 log.info("Insufficient balance for a minimum-size position")
@@ -846,6 +868,12 @@ class Agent:
                 size = round(min(max(size * factor, self.cfg.risk.min_position_usd), cap,
                                  self.executor.available_usd(self.pf)), 2)
                 sizing = f"size x{factor:.2f}" + (f" ({record.text()})" if record is not None else " (score)")
+            full_size, halved_by = size, []
+            if lesson < 1.0:  # a learned rule shrinks it after every other factor, with no minimum-size bump back up
+                size = round(size * lesson, 2)
+                halved_by = [x.strip() for x in lesson_note.removeprefix("learned_half").split(",") if x.strip()]
+                half = lesson_note.replace("learned_half", "learned rule: half size")
+                sizing = f"{sizing} | {half}" if sizing else half
             if self.route_check is not None and snap.chain == "solana" and ev.lane != "sniper" \
                     and (why := self.route_check.check(snap.mint, size)):
                 self._block(outcomes, ev, "safety", "honeypot_route", "unsafe: " + why, size=size)
@@ -885,6 +913,14 @@ class Agent:
                 self.analytics.log_entry(snap, ev.lane, ev.score, size, fill.price_usd, now, verdicts.get(snap.mint),
                                          kind=pos.kind, holders=prof.holders if prof else None)
             outcomes[snap.mint] = "bought"
+            if self.lessons is not None:
+                try:
+                    # what was actually applied at the fill: the halving rules and the sizes before and after them
+                    self.lessons.bought(snap, now, fill.price_usd, rules=halved_by,
+                                        full_usd=round(fill.usd_value * full_size / size, 2) if halved_by and size else None,
+                                        actual_usd=fill.usd_value)
+                except Exception as exc:
+                    log.warning("Lessons failed for %s: %s", snap.symbol, exc)
             if self.telemetry is not None:
                 self.telemetry.bought(ev.lane)
             self._announce(snap, now, ev.lane, note, size, fill.price_usd, report, unchecked=ev.lane == "unchecked",

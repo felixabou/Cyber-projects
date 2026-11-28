@@ -27,7 +27,7 @@ class FakeWebhook:
     def __init__(self):
         self.posts = []
 
-    def post(self, content="", embeds=None):
+    def post(self, content="", embeds=None, **kw):
         self.posts.append(embeds or [])
         return True
 
@@ -294,10 +294,12 @@ def test_webhook_drops_empty_values_and_keeps_discords_reason(caplog):
 
 
 class Flaky:
-    def __init__(self, fail_times):
-        self.fail_times, self.posts, self.last_error = fail_times, [], ""
+    def __init__(self, fail_times, retry_after=None):
+        self.fail_times, self.posts, self.last_error, self.retry_after = fail_times, [], "", retry_after
+        self.kw = []
 
-    def post(self, content="", embeds=None):
+    def post(self, content="", embeds=None, **kw):
+        self.kw.append(kw)
         if self.fail_times > 0:
             self.fail_times -= 1
             self.last_error = "HTTP 500: oops"
@@ -313,9 +315,13 @@ def test_a_refused_call_is_retried_and_survives_a_restart(tmp_path):
     assert len(caller.unsent) == 1
     again = Caller(CallerConfig(enabled=True, recap_hour_utc=None), hook, FakeDescriber(), tmp_path / "c.json")
     assert len(again.unsent) == 1  # kept across a restart
-    again.tick(NOW, lambda m: {})  # second failure
-    again.tick(NOW, lambda m: {})  # goes through
+    again.tick(NOW, lambda m: {})  # its 30s wait isn't over: nothing posted
+    assert len(hook.kw) == 1
+    again.tick(NOW + timedelta(seconds=31), lambda m: {})  # second failure
+    again.tick(NOW + timedelta(seconds=32), lambda m: {})  # waits 60s now
+    again.tick(NOW + timedelta(seconds=95), lambda m: {})  # goes through
     assert not again.unsent and hook.posts and hook.posts[0][0]["title"].startswith("CALL")
+    assert hook.kw[-1] == {"wait_on_limit": False, "timeout": 5.0}  # a re-post never sleeps on a rate limit
 
 
 def test_a_call_discord_keeps_refusing_is_dropped_with_a_reason(tmp_path, caplog):
@@ -324,6 +330,63 @@ def test_a_call_discord_keeps_refusing_is_dropped_with_a_reason(tmp_path, caplog
     hook = Flaky(fail_times=100)
     caller = Caller(CallerConfig(enabled=True, recap_hour_utc=None), hook, FakeDescriber(), tmp_path / "c.json")
     caller.call(make_snap(), NOW, "lowcap", "", 25, 0.001)
-    for _ in range(MAX_TRIES):
-        caller.tick(NOW, lambda m: {})
+    for i in range(MAX_TRIES + 3):
+        caller.tick(NOW + timedelta(hours=i + 1), lambda m: {})
     assert not caller.unsent and "dropped after" in caplog.text and "HTTP 500: oops" in caplog.text
+    assert 1 + sum(k == {"wait_on_limit": False, "timeout": 5.0} for k in hook.kw) == MAX_TRIES  # never more
+
+
+def test_every_failed_retry_is_saved_so_restarts_never_add_tries(tmp_path):
+    from memecoin_agent.caller import MAX_TRIES
+
+    hook = Flaky(fail_times=100)
+    path = tmp_path / "c.json"
+    cfg = CallerConfig(enabled=True, recap_hour_utc=None)
+    Caller(cfg, hook, FakeDescriber(), path).call(make_snap(), NOW, "lowcap", "", 25, 0.001)
+    t = NOW
+    for expected in range(2, MAX_TRIES + 2):  # a restart before every attempt
+        t += timedelta(hours=1)
+        c = Caller(cfg, hook, FakeDescriber(), path)
+        c.tick(t, lambda m: {})
+        on_disk = Caller(cfg, hook, FakeDescriber(), path).unsent
+        if expected < MAX_TRIES:
+            assert on_disk[0]["tries"] == expected  # in memory and on disk agree after each attempt
+        else:
+            assert on_disk == []
+    assert 1 + sum(k == {"wait_on_limit": False, "timeout": 5.0} for k in hook.kw) == MAX_TRIES  # follow-ups aside
+
+
+def test_a_discord_outage_only_costs_a_few_posts_per_tick(tmp_path):
+    from memecoin_agent.caller import RETRIES_PER_TICK
+
+    hook = Flaky(fail_times=100)
+    caller = Caller(CallerConfig(enabled=True, recap_hour_utc=None), hook, FakeDescriber(), tmp_path / "c.json")
+    for i in range(6):
+        caller.call(make_snap(mint=f"M{i}", symbol=f"S{i}"), NOW, "lowcap", "", 25, 0.001)
+    hook.kw.clear()
+    caller.tick(NOW + timedelta(minutes=5), lambda m: {})
+    assert len(hook.kw) == RETRIES_PER_TICK and len(caller.unsent) == 6
+
+
+def test_a_rate_limited_retry_waits_as_long_as_discord_asks(tmp_path):
+    hook = Flaky(fail_times=2, retry_after=900.0)
+    caller = Caller(CallerConfig(enabled=True, recap_hour_utc=None), hook, FakeDescriber(), tmp_path / "c.json")
+    caller.call(make_snap(), NOW, "lowcap", "", 25, 0.001)
+    assert caller.unsent[0]["next_at"] == NOW.timestamp() + 900  # longer than the 30s backoff
+    caller.tick(NOW + timedelta(seconds=60), lambda m: {})
+    assert len(hook.kw) == 1  # still waiting
+
+
+def test_webhook_gives_up_on_a_rate_limit_without_sleeping_when_asked():
+    slept, seen = [], []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(429, json={"retry_after": 12.5})
+
+    hook = DiscordWebhook("https://discord.com/api/webhooks/1/SECRET", sleep=slept.append,
+                          http=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert not hook.post(embeds=[{"title": "x"}], wait_on_limit=False)
+    assert slept == [] and len(seen) == 1 and hook.retry_after == 12.5 and "rate limited" in hook.last_error
+    assert not hook.post(embeds=[{"title": "x"}])  # a first call still waits once, then tries again
+    assert slept == [5.0] and len(seen) == 3

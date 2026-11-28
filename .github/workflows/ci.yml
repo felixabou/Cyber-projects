@@ -46,7 +46,7 @@ jobs:
       - name: Compile and import check
         run: |
           python -m compileall -q memecoin_agent tests
-          python -c "import memecoin_agent.cli, memecoin_agent.agent, memecoin_agent.exitval, memecoin_agent.telemetry, memecoin_agent.caller"
+          python -c "import memecoin_agent.cli, memecoin_agent.agent, memecoin_agent.exitval, memecoin_agent.telemetry, memecoin_agent.caller, memecoin_agent.lessons"
       - name: Tests (any file opened without an encoding fails the build)
         run: >
           python -X warn_default_encoding -m pytest -q -p no:cacheprovider -W error::EncodingWarning

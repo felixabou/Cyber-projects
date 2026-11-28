@@ -174,6 +174,7 @@ Every candidate that isn't bought is recorded with the stage that stopped it and
 | `larpcheck` | a bad LarpCheck verdict, or no verdict under the strict policy |
 | `regime` | the market-regime gate (market falling) |
 | `history` | the scan-log track record |
+| `lessons` | the agent's own lessons: a remembered bad actor, or a learned rule (`memecoin-agent lessons`) |
 | `risk` | entries paused or limited (kill switch, daily loss, positions, entries per hour, balance, lane cap) |
 | `execution` | paper-only chains in live mode, preflight refusals, failed buys |
 
@@ -255,7 +256,7 @@ graduation to PumpSwap; it cannot buy before the token itself exists.
 A second way in, next to the momentum filters: a token whose pool trades **$400k or more within
 its first 30 minutes** is bought, skipping the momentum filters (minimum age, the "too extended"
 cap and so on), once a **wallet scan** clears it. The usual RugCheck, GMGN and LarpCheck checks
-still run after the scan, so no coin is ever bought without a LarpCheck verdict.
+still run after the scan.
 
 **The wallet scan** uses two free sources, no API keys:
 
@@ -302,8 +303,9 @@ entry; the recorder currently captures these only for plausible pre-graduation c
 (from its metadata file) and its links. **Tech** is a launchpad, AI agent, app, protocol, lab,
 terminal, DEX, and so on. Any product signal counts: a word like that in the name or description,
 a GitHub repo, a docs site, or an `.app`/`.tech`/`.ai` website. Anything else is a **meme**.
-- **Tech tokens** get the full LarpCheck gate: no buy without a verdict, a check started if needed
-  (one of your daily credits), and an exit if LarpCheck flags it while held.
+- **Tech tokens** get the full LarpCheck gate: a bad verdict blocks the buy, the policy decides when there's
+  none (with `spend_credits: true`, a check is started first, one of your daily credits), and an exit if
+  LarpCheck flags it while held.
 - **Memes** get LarpCheck's free lookup only (`larpcheck.memes: lookup`). If someone already checked
   the coin and it came back LARP, SCAM or RIGGED, it isn't bought (or is sold if held). Otherwise it
   needs no verdict, and no check is started or report opened, so memes never cost a credit.
@@ -404,6 +406,74 @@ hour, is skipped. Otherwise the group's average 1-hour return scales the positio
 (never above the lane's cap). It says nothing until the log has enough rows, which takes a day or two.
 Positions are also sized by score: a candidate at its lane's minimum score gets 60% of the usual size
 (`risk.conviction_*`). Settings under `learning:`.
+
+## Lessons: the agent learns from its own mistakes (`memecoin-agent lessons`)
+
+The track record above is about groups of coins. Lessons are about **our own trades**, and they work in three ways:
+
+1. **Post-mortems.** Every closed trade that lost money gets one label:
+
+   | Label | What happened |
+   |---|---|
+   | rug | liquidity pulled, or the trade lost 80%+ (`lessons.rug_loss_pct`) |
+   | larpcheck flag | sold because LarpCheck flagged it while held |
+   | sold too early | stopped out, then the coin rose 50%+ above our sale within 12 hours |
+   | chased a pump | bought after +30% in 5 minutes or +200% in the hour |
+   | slow bleed | the time stop sold it |
+   | stopped out | a plain stop loss |
+
+2. **Bad actors.** When a trade ends as a rug, the coin's deployer wallet (RugCheck on Solana, GoPlus on EVM chains,
+   both free), its website and its X account are remembered for 90 days. Any new coin tied to one of them is skipped
+   at the `lessons` stage. Launchpad factories are never remembered, because blocking one would block every coin it
+   launches: they're listed in `lessons.ignore_deployers` (Pons is there by default), or detected after deploying 3+
+   coins we saw. To clear one that was blocked by mistake: `memecoin-agent lessons --forget ruggy.fun`.
+
+3. **Learned rules.** The learner looks for an entry pattern our losing trades shared, for example "up 13%+ in the
+   last 5 minutes" or "1h buy/sell ratio under 1.1". It tries each feature at a few thresholds, for all lanes and
+   per lane. Your trades are split by time into three periods:
+
+   | Period | Share | Used for |
+   |---|---|---|
+   | Learning | the oldest ~55% | choosing each rule: its threshold, skip or half size, which of two overlapping rules stays, the order |
+   | Validation | the next 25% (`holdout_share`) | one pass/fail test per chosen rule: the trades it matches must **also have lost** (at least 4 of them) |
+   | Final | the newest 20% (`final_share`) | **no decision at all**: the rules that passed are only measured there |
+
+   A trade only counts in a period if it **closed** strictly before the next period's first trade opened; one still
+   open then, or closing at that same moment, is left out (its result can't be shown to have come first) and the
+   report says how many. A rule must also match at least 8 learning trades,
+   never more than 40% of them, and be at least 10 points worse than the rest. Nothing is learned before 60 finished
+   trades with entry data.
+
+   An all-lanes rule replaces a lane rule only if it also passed and covers the lane rule's whole range with an
+   action at least as strict (skip covers half size); a lane rule with its own threshold or action stays.
+
+   Validation filters rules, and several rules share it, so the ones that pass tend to look better there than they
+   are. The final period is a fairer estimate, but it still comes from the same past trades. **The numbers to trust
+   most are "since switched on"**: once a rule is on, what it does is frozen (renewing it keeps its threshold and
+   action), and the report scores it on what it actually did after it switched on. Each decision is recorded when
+   it happens: a halved buy with the rules that halved it and its size before and after (taken from the fill), a
+   skip with its moment and price, and every buy with its fill price. An hour after each decision the coin is priced
+   again. For a half-size rule the report shows the dollars halving saved or cost on the trades it really halved (a
+   trade bought at full size, for example while `auto_apply` is off, is never credited). For a skip rule it shows
+   the skipped coins' return in the hour after the skip, from the skip's own price, next to the coins bought
+   meanwhile, measured the same way an hour after each buy. A coin skipped again on later scans counts once, and a
+   coin with no price an hour later is counted but not averaged. A combined line covers all the rules that are on,
+   each trade or coin counted once. Retiring a skip rule uses the same records.
+
+   A rule that passed validation switches on by itself (`lessons.auto_apply`, in paper and live); the final period
+   doesn't decide that either. It **skips** matching coins when its learning trades averaged below −15%, and
+   **halves** their size otherwise. At most 3 rules are on at a time. Each
+   expires after 14 days and is renewed only if it still holds up on the newer trades. A skip rule is retired early
+   when the coins it skipped (followed in the scan log) averaged +5% or better in their first hour.
+
+Several rules share the validation test (the report says how many), so one can pass by luck. That's why every rule has an expiry, a
+retirement check and the report shows both its in-sample and its out-of-sample numbers. **Lessons only ever skip a
+coin or make a buy smaller; they never remove or loosen a safety check.** Turn learned rules off with
+`lessons.auto_apply: false` (they're then shown only), or everything with `lessons.enabled: false`.
+
+`memecoin-agent lessons` prints the post-mortems, the remembered bad actors and the rules, learning from the latest
+trades without changing the running agent's file. With the Discord caller on, the same report is posted every Monday
+at 01:00 UTC ("What I learned this week", `lessons.weekly_post_*`). Everything is kept in `state/lessons.json`.
 
 ## Low-cap lane
 
@@ -522,6 +592,7 @@ The last check before any buy is [LarpCheck](https://larpcheck.app). It investig
 These catch what market data and RugCheck's summary miss. In the first live paper session, both tokens the agent bought had already been stamped RIGGED (linked wallets held 82% of supply; a 230-wallet farm held 30%). One dumped 99% three minutes after the buy. RugCheck had passed both.
 
 - **Where it runs:** first among the safety checks, on tokens that passed every filter, so a few lookups a day. Looking up existing verdicts is free.
+- **No credits by default** (`larpcheck.spend_credits: false`). LarpCheck charges a credit to start a check and to open someone else's full report, so by default the agent does neither, whatever `on_unchecked`, `max_checks_per_day` and `max_report_opens_per_day` say. It only reads verdicts someone else already got, for free: a bad one still blocks the buy and sells a held coin, and Discord calls still show it. Set `spend_credits: true` if you have credits again.
 - **What it blocks:** a story verdict of LARP, LIKELY LARP or SCAM, or a RIGGED stamp (configurable). Bad verdicts block even when out of date: a rigged holder base stays rigged.
 - **If a check is running:** the buy waits for the verdict (up to `pending_max_minutes`).
 - **When LarpCheck has no verdict to give**, a policy decides, set separately for paper and live trading:
@@ -529,16 +600,16 @@ These catch what market data and RugCheck's summary miss. In the first live pape
   | Setting | Default | No verdict means |
   |---|---|---|
   | `larpcheck.paper_policy` | `fallback` | the other safety checks (MEME OS, RugCheck, Jupiter, GMGN, the honeypot test) decide |
-  | `larpcheck.live_policy` | `strict` | no buy |
+  | `larpcheck.live_policy` | `fallback` | the same; `strict` (no buy) only makes sense with `spend_credits: true`, since few coins have a verdict otherwise |
 
   "No verdict" covers six distinct cases, each with its own machine-readable reason (`SafetyReport.category`): an explicit bad verdict (`larpcheck_bad_verdict`, blocked under both policies), no verdict yet (`larpcheck_no_verdict`), an outage (`larpcheck_outage`), no API key (`larpcheck_no_key`), credits used up (`larpcheck_no_credits`), and a check that is still running (`larpcheck_pending`: the buy waits up to `pending_max_minutes`) or didn't finish in time (`larpcheck_timeout`). A bad verdict seen earlier keeps blocking a coin even while LarpCheck is down. Under `strict`, a meme with no verdict isn't bought either (`memes: off` leaves memes out of LarpCheck).
 - **Counters** in the log and on the dashboard: `larpcheck_rejected`, `larpcheck_unavailable`, `larpcheck_fallback_allowed`, `larpcheck_pending`.
-- **A coin nobody has checked** gets a check started (`on_unchecked: check`), spending one of your daily credits (`max_checks_per_day`); `reject` never buys one, `allow` starts nothing and leaves it to the policy.
+- **A coin nobody has checked**: with `spend_credits: true`, it gets a check started (`on_unchecked: check`), spending one of your daily credits (`max_checks_per_day`); `reject` never buys one, `allow` starts nothing and leaves it to the policy. With `spend_credits: false` (the default) nothing is started and the policy decides.
 - **Older config files**: `require_verdict`, `fail_closed`, `on_no_credits` and `on_unavailable` are read and translated with a warning; they can only make the paper policy stricter.
 - **Exits never depend on LarpCheck.**
 - **In the dashboard:** the Scanner shows blocked coins as *Unsafe: larpcheck …* with an **evidence** link to the check's page. Coins it couldn't get a verdict for show as *No LarpCheck verdict: …*.
 
-Create an API key at https://larpcheck.app/me. Provide it as `LARPCHECK_API_KEY`, or in `~/.config/larpcheck/api_key`. Without a key, paper trading runs on the other checks (fallback) and live trading opens no positions (strict); exits still run.
+Create an API key at https://larpcheck.app/me. Provide it as `LARPCHECK_API_KEY`, or in `~/.config/larpcheck/api_key`. Without a key, the free lookups don't run either and the other checks decide (fallback); under a `strict` policy no positions open. Exits still run.
 
 **Held coins.** LarpCheck keeps watching after a buy. Every 5 minutes it re-reads the verdict of each coin held (free). When a coin is flagged, the agent first reads LarpCheck's reasoning: the summary, the claim and whether it held up, each risk finding with its evidence, and what would change the picture. Then it sells:
 
@@ -553,8 +624,8 @@ Create an API key at https://larpcheck.app/me. Provide it as `LARPCHECK_API_KEY`
 
 - **Dust** gets no stop loss, take-profit or time stop, and it doesn't use one of the open-position slots. It's sold when you close it (the dashboard's **Close**, or **Close all**), or when it stops qualifying: a later check stamps it RIGGED or anything other than OK, or its verdict is no longer LIKELY LARP/LIKELY REAL. That's re-checked every 5 minutes, for free.
 - **Where to read why:** the dashboard's positions table shows each coin's LarpCheck verdict, and the panel under it lays out why a coin was flagged. The trade journal records the verdict too.
-- **Full reports:** they're open for checks you ran. For someone else's check, the free plan spends a credit to open it (`max_report_opens_per_day`); after that the agent uses the free headline and stamp line.
-- **A held coin bought before it was checked** gets one check started for it.
+- **Full reports:** they're open for checks you ran. For someone else's check, opening it costs a credit: only with `spend_credits: true` (`max_report_opens_per_day`); otherwise the agent uses the free headline and stamp line.
+- **A held coin bought before it was checked** gets one check started for it, with `spend_credits: true` only.
 
 The recorder keeps to RugCheck, so backtests don't replay LarpCheck verdicts yet.
 
@@ -590,8 +661,9 @@ automatically; `--no-browser` and `--port` change that.
 - **Overview**:
   - equity, today's PnL, realized and unrealized PnL, cash and session win rate;
   - an equity chart (1H / 24H / 7D / All) with a hover readout and a table view;
-  - open positions, with each one's current exit price, take-profit progress and liquidity change since entry, and a **Close** button;
+  - open positions, with each one's exit plan, liquidity change since entry and LarpCheck verdict; click a row for its actions (the **Agent** switch, sell 25%, 50% or all);
   - how close you are to each risk limit;
+  - live activity: the latest buys, sells, scans and warnings from the log;
   - recent trades.
 - **Scanner**: every token from the last scan, with its score, key metrics and verdict. The verdict is *Bought*, *Passed filters*, *Unsafe: …* (the RugCheck reason) or the exact filters it failed. This is the place to tune your filters.
 - **Trades**: the trade journal, with transaction links in live mode, and downloads: this session's trades, the last 1–24 hours, or all of them.
@@ -727,8 +799,8 @@ comparison shows those coins doing worse.
 
 Safety checks run in this order on every coin the agent would buy: LarpCheck, MEME OS X-Ray, then RugCheck,
 Jupiter and GMGN (and the honeypot round trip). When MEME OS is out of credits or down, it passes the coin on and the
-original checks decide; LarpCheck does the same in paper trading (`paper_policy: fallback`) but refuses the buy in live
-trading (`live_policy: strict`). The original checks always run.
+original checks decide; LarpCheck does the same (`paper_policy` and `live_policy`: `fallback`). The original checks
+always run.
 
 With a MEME OS key (`MEMEOS_API_KEY`), each candidate gets an X-Ray report (5 credits). A verdict in
 `memeos.reject_verdicts` (HIGH RISK and worse) skips the coin; CAUTION does not, since X-Ray gives every new, thin
@@ -737,9 +809,9 @@ the share of supply held by wallets funded from the same source (bundle check, 3
 `bundle_min_credits` (500) or more are left so a small balance such as the free checks goes to the buy checks.
 When the balance can't pay for another X-Ray, or MEME OS answers 402, X-Ray switches off for the day.
 
-When LarpCheck has no verdict to give (no credits, no key, down, unchecked, or a check that didn't finish), paper
-trading lets the other safety checks decide (`larpcheck.paper_policy: fallback`) and live trading doesn't buy
-(`larpcheck.live_policy: strict`); a bad verdict LarpCheck already has blocks a coin either way.
+When LarpCheck has no verdict to give (no credits, no key, down, unchecked, or a check that didn't finish), the other
+safety checks decide (`larpcheck.paper_policy` and `live_policy`: `fallback`); a bad verdict LarpCheck already has
+blocks a coin either way.
 
 Follow-ups at 15 minutes, 1 hour and 4 hours show the move since the call, and a daily recap (00:00 UTC) shows
 the last 24 hours: how many calls, how many went up 50% or doubled, the median after an hour, and the best.
@@ -959,6 +1031,7 @@ memecoin_agent/
   data/chain_safety.py   honeypot/tax checks for other chains (GMGN, GoPlus)
   data/trending.py   extra discovery: Jupiter and GeckoTerminal live lists
   edge.py            market regime gate, scan-log track record, conviction sizing
+  lessons.py         post-mortems, bad-actor memory, learned rules (out-of-sample), `lessons`
   exitlab.py         replay past entries on minute candles under different exit settings
   scanlog.py         scan-everything log and its report
   execution/paper.py     simulated fills (fees + x*y=k price impact)
