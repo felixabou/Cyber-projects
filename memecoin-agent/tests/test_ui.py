@@ -80,7 +80,10 @@ def test_view_reflects_agent_and_controls_work(dashboard):
     v = client.get("/api/view").json()
     assert v["mode"] == "paper" and [p["mint"] for p in v["positions"]] == ["GOOD"]
     verdicts = {c["mint"]: c["outcome"] for c in v["scan"]["candidates"]}
-    assert verdicts["GOOD"] == "bought" and verdicts["BAD"].startswith("unsafe")
+    # GOOD is only a candidate in the scan that bought it: later scans leave held tokens out. The fixture
+    # ticks every 0.05 s, so a slow runner (Windows CI) can already be past that scan when this reads the
+    # view; the position and the buy above show it was bought either way.
+    assert verdicts.get("GOOD", "bought") == "bought" and verdicts["BAD"].startswith("unsafe")
     assert v["trades"][0]["side"] == "buy"
 
     assert client.post("/api/control", json={"action": "pause"}).json()["ok"]
