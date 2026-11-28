@@ -105,6 +105,20 @@ learning:                     # track record from the scan log (agent.scan_log_f
   min_size_factor: 0.6        # position size scales between these with the group's average 1h return
   max_size_factor: 1.25
 
+lessons:                      # learning from our own trades (`memecoin-agent lessons`); only skips or shrinks buys
+  enabled: true
+  block_bad_actors: true      # skip new coins from the deployer, website or X account of a coin that rugged us
+  bad_actor_days: 90
+  rug_loss_pct: 80            # a trade that lost this much (or "liquidity pulled") counts as a rug
+  ignore_deployers: ["0x3711cea4feade896c913c68f01eda97cb06d1a42"]  # launchpad factories (Pons), never blocked
+  learn_rules: true
+  auto_apply: true            # learned rules switch on by themselves, paper and live (false: shown only)
+  min_trades: 40              # finished trades before any rule is learned
+  holdout_share: 0.3          # newest 30% of trades are kept out of learning to test each rule on
+  max_active: 3
+  expiry_days: 14             # then a rule must still hold up on the newer trades
+  weekly_post: true           # "What I learned this week" to Discord, Mondays 01:00 UTC
+
 execution:
   mode: paper                # paper | live  (live also needs MEMECOIN_AGENT_CONFIRM_LIVE=yes)
   slippage_bps: 300

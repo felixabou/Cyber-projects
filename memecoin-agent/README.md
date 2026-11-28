@@ -174,6 +174,7 @@ Every candidate that isn't bought is recorded with the stage that stopped it and
 | `larpcheck` | a bad LarpCheck verdict, or no verdict under the strict policy |
 | `regime` | the market-regime gate (market falling) |
 | `history` | the scan-log track record |
+| `lessons` | the agent's own lessons: a remembered bad actor, or a learned rule (`memecoin-agent lessons`) |
 | `risk` | entries paused or limited (kill switch, daily loss, positions, entries per hour, balance, lane cap) |
 | `execution` | paper-only chains in live mode, preflight refusals, failed buys |
 
@@ -404,6 +405,48 @@ hour, is skipped. Otherwise the group's average 1-hour return scales the positio
 (never above the lane's cap). It says nothing until the log has enough rows, which takes a day or two.
 Positions are also sized by score: a candidate at its lane's minimum score gets 60% of the usual size
 (`risk.conviction_*`). Settings under `learning:`.
+
+## Lessons: the agent learns from its own mistakes (`memecoin-agent lessons`)
+
+The track record above is about groups of coins. Lessons are about **our own trades**, and they work in three ways:
+
+1. **Post-mortems.** Every closed trade that lost money gets one label:
+
+   | Label | What happened |
+   |---|---|
+   | rug | liquidity pulled, or the trade lost 80%+ (`lessons.rug_loss_pct`) |
+   | larpcheck flag | sold because LarpCheck flagged it while held |
+   | sold too early | stopped out, then the coin rose 50%+ above our sale within 12 hours |
+   | chased a pump | bought after +30% in 5 minutes or +200% in the hour |
+   | slow bleed | the time stop sold it |
+   | stopped out | a plain stop loss |
+
+2. **Bad actors.** When a trade ends as a rug, the coin's deployer wallet (RugCheck on Solana, GoPlus on EVM chains,
+   both free), its website and its X account are remembered for 90 days. Any new coin tied to one of them is skipped
+   at the `lessons` stage. Launchpad factories are never remembered, because blocking one would block every coin it
+   launches: they're listed in `lessons.ignore_deployers` (Pons is there by default), or detected after deploying 3+
+   coins we saw. To clear one that was blocked by mistake: `memecoin-agent lessons --forget ruggy.fun`.
+
+3. **Learned rules.** The learner looks for an entry pattern our losing trades shared, for example "up 13%+ in the
+   last 5 minutes" or "1h buy/sell ratio under 1.1". It tries each feature at a few thresholds, for all lanes and
+   per lane, and learns on the **oldest 70%** of trades. A rule is kept only if the trades it matches **also lost**
+   on the **newest 30%**, which the learner never saw (out-of-sample). It also has to match at least 8 learning and
+   4 held-out trades, never more than 40% of all trades, and be at least 10 points worse than the rest. Nothing is
+   learned before 40 finished trades with entry data.
+
+   A kept rule switches on by itself (`lessons.auto_apply`, in paper and live). It **skips** matching coins when its
+   held-out trades averaged below −15%, and **halves** their size otherwise. At most 3 rules are on at a time. Each
+   expires after 14 days and is renewed only if it still holds up on the newer trades. A skip rule is retired early
+   when the coins it skipped (followed in the scan log) averaged +5% or better in their first hour.
+
+Many rules are tried, so one can pass the out-of-sample test by luck. That's why every rule has an expiry, a
+retirement check and the report shows both its in-sample and its out-of-sample numbers. **Lessons only ever skip a
+coin or make a buy smaller; they never remove or loosen a safety check.** Turn learned rules off with
+`lessons.auto_apply: false` (they're then shown only), or everything with `lessons.enabled: false`.
+
+`memecoin-agent lessons` prints the post-mortems, the remembered bad actors and the rules, learning from the latest
+trades without changing the running agent's file. With the Discord caller on, the same report is posted every Monday
+at 01:00 UTC ("What I learned this week", `lessons.weekly_post_*`). Everything is kept in `state/lessons.json`.
 
 ## Low-cap lane
 
@@ -959,6 +1002,7 @@ memecoin_agent/
   data/chain_safety.py   honeypot/tax checks for other chains (GMGN, GoPlus)
   data/trending.py   extra discovery: Jupiter and GeckoTerminal live lists
   edge.py            market regime gate, scan-log track record, conviction sizing
+  lessons.py         post-mortems, bad-actor memory, learned rules (out-of-sample), `lessons`
   exitlab.py         replay past entries on minute candles under different exit settings
   scanlog.py         scan-everything log and its report
   execution/paper.py     simulated fills (fees + x*y=k price impact)

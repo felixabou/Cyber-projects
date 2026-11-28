@@ -1,0 +1,636 @@
+"""The agent learning from its own mistakes. Read it with `memecoin-agent lessons`.
+
+Three parts, all fed by the files the agent already writes (trades.csv, entries.csv, after_exit.csv, scans.csv):
+
+1. Post-mortems (postmortem): every closed trade that lost money gets one label for what went wrong:
+
+       rug              liquidity pulled, or the trade lost rug_loss_pct or more
+       larpcheck flag   sold because LarpCheck flagged it while held
+       sold too early   stopped out, then the coin rose 50%+ above our sale within 12 hours
+       chased a pump    bought after a big run (+30% in 5 minutes or +200% in the hour)
+       slow bleed       the time stop sold it
+       stopped out      a plain stop loss
+       other            anything else
+
+2. Bad actors (BadActors): when a trade ends as a rug, the coin's deployer wallet, website domain and X account are
+   remembered for bad_actor_days, and a new candidate tied to any of them is skipped. Launchpad factories (one
+   deployer behind many coins) are never remembered: listed in ignore_deployers, or seen deploying 3+ coins.
+
+3. Learned rules (learn_rules): entry patterns that our losing trades shared, like "up 40%+ in the last 5 minutes"
+   or "buy/sell ratio under 1.1". Each candidate rule is learned on the older trades and kept only if the trades it
+   matches ALSO lost on the newest holdout_share of trades, which the learner never saw (out-of-sample). A kept
+   rule skips matching coins (held-out matched trades averaged below skip_below_pct) or halves their size.
+
+   Many candidate rules are tried, so some will pass by luck: that is why each needs the out-of-sample test, an
+   expiry (expiry_days, then it must pass again on the newer data), and a retirement check (the coins a skip rule
+   skipped are followed in the scan log; if they did fine, the rule is retired).
+
+Every lesson only skips a coin or makes a buy smaller. None removes, loosens or replaces a safety check.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import statistics
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlparse
+
+import httpx
+
+from .analytics import RoundTrip, round_trips
+from .config import LessonsConfig
+from .models import TokenSnapshot
+
+log = logging.getLogger(__name__)
+
+LABELS = ("rug", "larpcheck flag", "sold too early", "chased a pump", "slow bleed", "stopped out", "other")
+SOLD_EARLY_PCT = 50.0  # the coin rose this much above our sale price after a losing exit
+CHASE_M5, CHASE_H1 = 30.0, 200.0
+SHARED_DEPLOYER_COINS = 3  # a deployer seen behind this many coins is a launch service, never a bad actor
+# Not a project's own website: social networks, link pages, launchpads and market sites.
+NOT_A_SITE = {"x.com", "twitter.com", "t.me", "telegram.me", "telegram.org", "discord.gg", "discord.com",
+              "dexscreener.com", "pump.fun", "github.com", "linktr.ee", "youtube.com", "youtu.be", "tiktok.com",
+              "instagram.com", "medium.com", "gmgn.ai", "birdeye.so", "solscan.io", "etherscan.io", "bscscan.com",
+              "basescan.org", "coingecko.com", "coinmarketcap.com", "reddit.com", "facebook.com", "warpcast.com",
+              "larpcheck.app", "rugcheck.xyz", "bubblemaps.io", "jup.ag", "raydium.io", "uniswap.org",
+              "heyresearch.xyz", "linkedin.com", "beacons.ai", "bio.link", "carrd.co", "letsbonk.fun"}
+NOT_A_HANDLE = {"i", "home", "search", "intent", "share", "hashtag", "explore", "settings"}
+GOPLUS_CHAIN = {"ethereum": 1, "bsc": 56, "base": 8453, "arbitrum": 42161, "polygon": 137, "avalanche": 43114,
+                "robinhood": 4663}
+
+# Entry features a rule can use: the entries.csv column, how to read it off a live candidate, and which side of a
+# threshold is the risky one (">=": high values lost, "<=": low values lost).
+FEATURES: dict[str, tuple[Callable[[TokenSnapshot, float, datetime], float | None], tuple[str, ...], str]] = {
+    "chg_m5": (lambda s, sc, now: s.price_change_m5, (">=",), "5m price change %"),
+    "chg_h1": (lambda s, sc, now: s.price_change_h1, (">=", "<="), "1h price change %"),
+    "buy_sell_m5": (lambda s, sc, now: s.buy_sell_ratio_m5, ("<=",), "5m buy/sell ratio"),
+    "buy_sell_h1": (lambda s, sc, now: s.buy_sell_ratio_h1, ("<=",), "1h buy/sell ratio"),
+    "age_min": (lambda s, sc, now: s.age_minutes(now), ("<=", ">="), "age (minutes)"),
+    "liquidity_usd": (lambda s, sc, now: s.liquidity_usd, ("<=",), "liquidity $"),
+    "market_cap_usd": (lambda s, sc, now: s.market_cap_usd, ("<=", ">="), "market cap $"),
+    "volume_h1": (lambda s, sc, now: s.volume_h1, ("<=", ">="), "1h volume $"),
+    "txns_h1": (lambda s, sc, now: float(s.txns_h1), ("<=",), "1h transactions"),
+    "score": (lambda s, sc, now: sc, ("<=",), "entry score"),
+}
+QUANTILES = {">=": (0.67, 0.8), "<=": (0.2, 0.33)}
+
+
+def _f(v: Any) -> float | None:
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if x == x else None  # NaN
+
+
+def _mean(xs: list[float]) -> float:
+    return statistics.fmean(xs) if xs else 0.0
+
+
+# -- 1. post-mortems -----------------------------------------------------------------------------------------------
+def postmortem(rt: RoundTrip, rug_loss_pct: float = 80.0) -> str | None:
+    """What went wrong with one closed trade (None: it made money, or broke even)."""
+    if rt.closed is None or rt.pnl >= 0:
+        return None
+    kinds = set(rt.kinds)
+    if "liquidity pulled" in kinds or rt.pct <= -rug_loss_pct:
+        return "rug"
+    if "larpcheck flag" in kinds:
+        return "larpcheck flag"
+    high = _f(rt.after.get("high_pct"))
+    if high is not None and high >= SOLD_EARLY_PCT and kinds & {"stop loss", "trailing stop", "time stop", "dip review"}:
+        return "sold too early"
+    m5, h1 = _f(rt.entry.get("chg_m5")), _f(rt.entry.get("chg_h1"))
+    if (m5 is not None and m5 >= CHASE_M5) or (h1 is not None and h1 >= CHASE_H1):
+        return "chased a pump"
+    if rt.final_kind == "time stop":
+        return "slow bleed"
+    if rt.final_kind in ("stop loss", "trailing stop"):
+        return "stopped out"
+    return "other"
+
+
+def left_on_table(rt: RoundTrip) -> bool:
+    """A winning trade sold before the coin doubled again (12h after-sale window)."""
+    high = _f(rt.after.get("high_pct"))
+    return rt.pnl > 0 and high is not None and high >= 100
+
+
+@dataclass
+class PostmortemSummary:
+    trades: int
+    losers: int
+    by_label: dict[str, tuple[int, float]]  # label -> (count, dollars lost)
+    left_on_table: int
+    recent: list[tuple[RoundTrip, str]]  # newest losers first
+
+    def lines(self, top: int = 10) -> list[str]:
+        out = [f"{self.trades} closed trades, {self.losers} lost money."]
+        for label in LABELS:
+            n, usd = self.by_label.get(label, (0, 0.0))
+            if n:
+                out.append(f"  {label:<16} {n:>4}  {usd:>+10.2f}")
+        if self.left_on_table:
+            out.append(f"  {self.left_on_table} winning trade(s) were sold before the coin doubled again")
+        return out
+
+
+def summarize(trips: list[RoundTrip], rug_loss_pct: float = 80.0) -> PostmortemSummary:
+    closed = [r for r in trips if r.closed is not None]
+    by: dict[str, list[float]] = {}
+    labelled = []
+    for r in closed:
+        label = postmortem(r, rug_loss_pct)
+        if label:
+            by.setdefault(label, []).append(r.pnl)
+            labelled.append((r, label))
+    labelled.sort(key=lambda x: x[0].closed or x[0].opened, reverse=True)
+    return PostmortemSummary(len(closed), len(labelled), {k: (len(v), sum(v)) for k, v in by.items()},
+                             sum(1 for r in closed if left_on_table(r)), labelled)
+
+
+# -- 2. bad actors --------------------------------------------------------------------------------------------------
+def identities(links: list[str]) -> list[tuple[str, str]]:
+    """("site", domain) and ("x", handle) pairs from a coin's website and social links."""
+    out: list[tuple[str, str]] = []
+    for link in links or []:
+        try:
+            u = urlparse(link if "://" in link else f"https://{link}")
+        except ValueError:
+            continue
+        host = (u.hostname or "").lower().removeprefix("www.")
+        if not host:
+            continue
+        parts = [p for p in u.path.split("/") if p]
+        if host in ("x.com", "twitter.com", "mobile.twitter.com"):
+            if len(parts) >= 3 and parts[0] == "i" and parts[1] == "communities":
+                out.append(("x", f"community/{parts[2]}"))
+            elif parts and parts[0].lower() not in NOT_A_HANDLE and re.fullmatch(r"[A-Za-z0-9_]{1,15}", parts[0]):
+                out.append(("x", parts[0].lower()))
+        elif host not in NOT_A_SITE and not any(host.endswith("." + d) for d in NOT_A_SITE):
+            out.append(("site", host))
+    return list(dict.fromkeys(out))
+
+
+@dataclass
+class BadActor:
+    kind: str  # "deployer", "site", "x" or "mint"
+    value: str
+    reason: str
+    symbol: str
+    mint: str
+    at: str  # ISO time it was remembered
+
+    def label(self) -> str:
+        what = {"deployer": "deployer", "site": "website", "x": "X account", "mint": "coin"}.get(self.kind, self.kind)
+        return f"{what} {self.value}"
+
+
+class DeployerLookup:
+    """Who deployed a coin: RugCheck's report on Solana, GoPlus on EVM chains. Free; None when unknown."""
+
+    def __init__(self, http: httpx.Client | None = None) -> None:
+        self.http = http or httpx.Client(timeout=6.0, headers={"Accept": "application/json"})
+        self.cache: dict[str, str | None] = {}
+
+    def __call__(self, chain: str, mint: str) -> str | None:
+        key = f"{chain}:{mint}"
+        if key in self.cache:
+            return self.cache[key]
+        who: str | None = None
+        try:
+            if chain == "solana":
+                r = self.http.get(f"https://api.rugcheck.xyz/v1/tokens/{mint}/report")
+                if r.status_code == 200:
+                    who = (r.json() or {}).get("creator")
+            elif chain in GOPLUS_CHAIN:
+                r = self.http.get(f"https://api.gopluslabs.io/api/v1/token_security/{GOPLUS_CHAIN[chain]}",
+                                  params={"contract_addresses": mint})
+                if r.status_code == 200:
+                    res = ((r.json() or {}).get("result") or {}).get(mint.lower()) or {}
+                    who = res.get("creator_address")
+        except (httpx.HTTPError, ValueError, AttributeError) as exc:
+            log.debug("Deployer lookup for %s failed: %s", mint, exc)
+            return None  # not cached: try again next time
+        who = str(who).lower() if who and chain != "solana" else (str(who) if who else None)
+        self.cache[key] = who
+        if len(self.cache) > 20_000:
+            self.cache = dict(list(self.cache.items())[-10_000:])
+        return who
+
+
+# -- 3. learned rules -----------------------------------------------------------------------------------------------
+@dataclass
+class Rule:
+    feature: str
+    op: str  # ">=" or "<="
+    threshold: float
+    lane: str = "*"  # "*" = every lane
+    action: str = "half"  # "skip" or "half"
+    train_n: int = 0
+    train_avg: float = 0.0  # matched trades' average % (learning set, in-sample)
+    train_rest: float = 0.0  # the other trades' average %
+    test_n: int = 0
+    test_avg: float = 0.0  # matched trades' average % on the held-out newest trades (out-of-sample)
+    test_rest: float = 0.0
+    test_saved: float = 0.0  # dollars the held-out matched trades lost (what skipping them would have saved)
+    status: str = "candidate"  # candidate / active / retired
+    activated_at: str | None = None
+    expires_at: str | None = None
+    retired_why: str = ""
+
+    @property
+    def id(self) -> str:
+        return f"{self.lane}:{self.feature}{self.op}{self.threshold:g}"
+
+    def describe(self) -> str:
+        name = FEATURES[self.feature][2] if self.feature in FEATURES else self.feature
+        lane = "" if self.lane == "*" else f" ({self.lane} lane)"
+        return f"{name} {'at least' if self.op == '>=' else 'at most'} {self.threshold:g}{lane}"
+
+    def matches_row(self, row: dict[str, Any], lane: str) -> bool:
+        if self.lane != "*" and lane != self.lane:
+            return False
+        v = _f(row.get(self.feature))
+        return v is not None and (v >= self.threshold if self.op == ">=" else v <= self.threshold)
+
+    def matches(self, snap: TokenSnapshot, lane: str, score: float, now: datetime) -> bool:
+        if self.lane != "*" and lane != self.lane or self.feature not in FEATURES:
+            return False
+        try:
+            v = _f(FEATURES[self.feature][0](snap, score, now))
+        except Exception:
+            return False
+        return v is not None and (v >= self.threshold if self.op == ">=" else v <= self.threshold)
+
+    def stats_text(self) -> str:
+        return (f"learning set {self.train_n} trades avg {self.train_avg:+.1f}% vs {self.train_rest:+.1f}% for the rest "
+                f"(IN-SAMPLE); held-out {self.test_n} trades avg {self.test_avg:+.1f}% vs {self.test_rest:+.1f}% "
+                f"(OUT-OF-SAMPLE, ${-self.test_saved:,.2f} lost)")
+
+
+def _threshold(values: list[float], q: float) -> float:
+    v = sorted(values)
+    x = v[min(len(v) - 1, max(0, int(round(q * (len(v) - 1)))))]
+    return float(f"{x:.3g}")  # a readable number
+
+
+def learn_rules(trips: list[RoundTrip], cfg: LessonsConfig) -> tuple[list[Rule], str]:
+    """Candidate rules that held up out-of-sample, best first, and a one-line note on the data."""
+    usable = sorted((r for r in trips if r.closed is not None and r.cost > 0 and r.entry), key=lambda r: r.opened)
+    if len(usable) < cfg.min_trades:
+        return [], f"watching: {len(usable)} finished trades with entry data, rules start at {cfg.min_trades}"
+    cut = int(round(len(usable) * (1 - cfg.holdout_share)))
+    train, test = usable[:cut], usable[cut:]
+    lanes = ["*"] + sorted({r.entry.get("lane") or "" for r in train} - {""})
+    found: dict[tuple[str, str], Rule] = {}
+    for lane in lanes:
+        tr = [r for r in train if lane == "*" or r.entry.get("lane") == lane]
+        te = [r for r in test if lane == "*" or r.entry.get("lane") == lane]
+        if len(tr) < cfg.min_matched_train * 2 or len(te) < cfg.min_matched_test:
+            continue
+        if lane != "*" and len(tr) == len(train) and len(te) == len(test):
+            continue  # every trade is in this lane: the all-lanes rules already say it
+        for feat, (_, ops, _) in FEATURES.items():
+            vals = [v for v in (_f(r.entry.get(feat)) for r in tr) if v is not None]
+            if len(vals) < cfg.min_matched_train * 2:
+                continue
+            for op in ops:
+                for q in QUANTILES[op]:
+                    rule = Rule(feat, op, _threshold(vals, q), lane)
+                    if _evaluate(rule, tr, te, cfg):
+                        key = (lane, feat)
+                        if key not in found or rule.test_saved < found[key].test_saved:
+                            found[key] = rule
+    for (lane, feat), rule in list(found.items()):  # a lane rule the all-lanes rule already covers adds nothing
+        if lane != "*" and ("*", feat) in found and found[("*", feat)].op == rule.op:
+            del found[(lane, feat)]
+    rules = sorted(found.values(), key=lambda r: r.test_saved)  # most money the held-out losers lost first
+    return rules, f"{len(usable)} finished trades: learned on the oldest {len(train)}, tested on the newest {len(test)}"
+
+
+def _evaluate(rule: Rule, train: list[RoundTrip], test: list[RoundTrip], cfg: LessonsConfig) -> bool:
+    lane_of = lambda r: r.entry.get("lane") or ""  # noqa: E731
+    m = [r for r in train if rule.matches_row(r.entry, lane_of(r))]
+    rest = [r for r in train if r not in m]
+    if len(m) < cfg.min_matched_train or len(m) > cfg.max_match_share * len(train) or not rest:
+        return False
+    avg_m, avg_rest = _mean([r.pct for r in m]), _mean([r.pct for r in rest])
+    if avg_m >= 0 or avg_m > avg_rest - cfg.min_gap_pct:
+        return False
+    mt = [r for r in test if rule.matches_row(r.entry, lane_of(r))]
+    rest_t = [r for r in test if r not in mt]
+    if len(mt) < cfg.min_matched_test:
+        return False
+    avg_mt, avg_rest_t, lost = _mean([r.pct for r in mt]), _mean([r.pct for r in rest_t]), sum(r.pnl for r in mt)
+    if avg_mt >= 0 or (rest_t and avg_mt >= avg_rest_t) or lost >= 0:
+        return False
+    rule.train_n, rule.train_avg, rule.train_rest = len(m), avg_m, avg_rest
+    rule.test_n, rule.test_avg, rule.test_rest, rule.test_saved = len(mt), avg_mt, avg_rest_t, lost
+    rule.action = "skip" if avg_mt <= cfg.skip_below_pct else "half"
+    return True
+
+
+# -- the live object --------------------------------------------------------------------------------------------------
+def _iso(t: datetime) -> str:
+    return t.astimezone(timezone.utc).isoformat()
+
+
+def _parse(s: str | None) -> datetime | None:
+    try:
+        return datetime.fromisoformat(s) if s else None
+    except ValueError:
+        return None
+
+
+class Lessons:
+    """Bad-actor blocking and learned rules for the buy path, plus the weekly report. Never raises into a scan."""
+
+    def __init__(self, cfg: LessonsConfig, trades_csv: str | Path, state_dir: str | Path,
+                 scan_log: str | Path | None = None, deployer: Callable[[str, str], str | None] | None = None,
+                 poster: Callable[[dict], bool] | None = None, read_only: bool = False) -> None:
+        self.cfg = cfg
+        self.read_only = read_only  # `memecoin-agent lessons`: report without touching the running agent's file
+        self.trades_csv, self.dir = Path(trades_csv), Path(state_dir)
+        self.scan_log = Path(scan_log) if scan_log else None
+        self.path = Path(cfg.file)
+        self.deployer = deployer
+        self.poster = poster
+        self.actors: dict[str, BadActor] = {}  # "kind:value" -> actor
+        self.rules: list[Rule] = []  # active and retired (candidates are recomputed)
+        self.candidates: list[Rule] = []
+        self.note = ""
+        self.deployer_coins: dict[str, list[str]] = {}  # deployer -> mints seen (shared deployers are not bad actors)
+        self.watched: dict[str, dict[str, Any]] = {}  # mint -> what we know of a held coin, for when it rugs
+        self.handled: set[str] = set()  # round trips already judged ("mint@opened")
+        self.last_learn: str | None = None
+        self.last_post: str | None = None
+        self._load()
+
+    # persistence
+    def _load(self) -> None:
+        try:
+            d = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        for a in d.get("bad_actors", []):
+            try:
+                actor = BadActor(**a)
+                self.actors[f"{actor.kind}:{actor.value}"] = actor
+            except TypeError:
+                continue
+        for r in d.get("rules", []):
+            try:
+                self.rules.append(Rule(**r))
+            except TypeError:
+                continue
+        self.deployer_coins = {k: list(v) for k, v in (d.get("deployer_coins") or {}).items()}
+        self.watched = dict(d.get("watched") or {})
+        self.handled = set(d.get("handled") or [])
+        self.last_learn, self.last_post = d.get("last_learn"), d.get("last_post")
+
+    def save(self) -> None:
+        if self.read_only:
+            return
+        d = {"bad_actors": [asdict(a) for a in self.actors.values()], "rules": [asdict(r) for r in self.rules],
+             "deployer_coins": {k: v[-20:] for k, v in list(self.deployer_coins.items())[-5000:]},
+             "watched": self.watched, "handled": sorted(self.handled)[-5000:],
+             "last_learn": self.last_learn, "last_post": self.last_post}
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError as exc:
+            log.warning("Could not save %s: %s", self.path, exc)
+
+    def trips(self) -> list[RoundTrip]:
+        return round_trips(self.trades_csv, self.dir / "entries.csv", self.dir / "after_exit.csv")
+
+    # bad actors
+    def _deployer_of(self, snap: TokenSnapshot) -> str | None:
+        if not self.cfg.resolve_deployer or self.deployer is None:
+            return None
+        who = self.deployer(snap.chain, snap.mint)
+        if who:
+            seen = self.deployer_coins.setdefault(who, [])
+            if snap.mint not in seen:
+                seen.append(snap.mint)
+        return who
+
+    def _shared(self, deployer: str) -> bool:
+        ignored = {d.lower() for d in self.cfg.ignore_deployers}
+        return deployer.lower() in ignored or len(self.deployer_coins.get(deployer, [])) >= SHARED_DEPLOYER_COINS
+
+    def bought(self, snap: TokenSnapshot) -> None:
+        """Remember who is behind a coin we just bought, in case it rugs."""
+        if not self.cfg.enabled:
+            return
+        try:
+            who = self._deployer_of(snap)
+        except Exception as exc:
+            log.debug("Deployer lookup failed for %s: %s", snap.symbol, exc)
+            who = None
+        self.watched[snap.mint] = {"symbol": snap.symbol, "chain": snap.chain, "links": list(snap.links or []),
+                                   "deployer": who}
+        self.save()
+
+    def remember(self, mint: str, symbol: str, reason: str, now: datetime, links: list[str] | None = None,
+                 deployer: str | None = None) -> list[BadActor]:
+        """Remember a rugged coin's deployer, website and X account. Returns what was added."""
+        added = []
+        items = [("mint", mint)] + identities(links or [])
+        if deployer and not self._shared(deployer):
+            items.append(("deployer", deployer))
+        elif deployer:
+            log.info("Not remembering deployer %s of %s: it launches many coins (a launchpad)", deployer, symbol)
+        for kind, value in items:
+            key = f"{kind}:{value}"
+            if key not in self.actors:
+                self.actors[key] = BadActor(kind, value, reason, symbol, mint, _iso(now))
+                added.append(self.actors[key])
+        if added:
+            log.warning("Lesson: %s rugged (%s); remembering %s", symbol, reason,
+                        ", ".join(a.label() for a in added if a.kind != "mint") or "the coin")
+        self.save()
+        return added
+
+    def forget(self, value: str) -> int:
+        """Drop remembered bad actors whose value matches (e.g. a wrongly blocked website)."""
+        v = value.strip().lower()
+        keys = [k for k, a in self.actors.items() if a.value.lower() == v or a.mint.lower() == v]
+        for k in keys:
+            del self.actors[k]
+        if keys:
+            self.save()
+        return len(keys)
+
+    def _prune(self, now: datetime) -> None:
+        cut = now - timedelta(days=self.cfg.bad_actor_days)
+        old = [k for k, a in self.actors.items() if (_parse(a.at) or now) < cut]
+        for k in old:
+            del self.actors[k]
+
+    def bad_actor(self, snap: TokenSnapshot) -> BadActor | None:
+        if not self.cfg.enabled or not self.cfg.block_bad_actors or not self.actors:
+            return None
+        hit = self.actors.get(f"mint:{snap.mint}")
+        for kind, value in identities(snap.links):
+            hit = hit or self.actors.get(f"{kind}:{value}")
+        if hit is None and any(a.kind == "deployer" for a in self.actors.values()):
+            who = self._deployer_of(snap)
+            if who and not self._shared(who):
+                hit = self.actors.get(f"deployer:{who}")
+        return hit
+
+    # the buy path
+    def judge(self, snap: TokenSnapshot, lane: str, score: float, now: datetime) -> tuple[str | None, float, str]:
+        """(why to skip or None, size factor <= 1, telemetry reason) for a candidate that passed every check."""
+        if not self.cfg.enabled:
+            return None, 1.0, ""
+        actor = self.bad_actor(snap)
+        if actor is not None:
+            return (f"skipped: lesson learned, {actor.label()} was behind {actor.symbol}, which rugged us "
+                    f"({actor.reason})"), 1.0, "bad_actor"
+        if not self.cfg.auto_apply:
+            return None, 1.0, ""
+        factor, halves = 1.0, []
+        for r in self.rules:
+            if r.status != "active" or not r.matches(snap, lane, score, now):
+                continue
+            if r.action == "skip":
+                return f"skipped: learned rule {r.id}: {r.describe()} lost before ({r.stats_text()})", 1.0, "learned_rule"
+            factor, halves = 0.5, halves + [r.id]
+        return None, factor, ("learned_half " + ", ".join(halves)) if halves else ""
+
+    # learning
+    def tick(self, now: datetime) -> None:
+        """Judge newly closed trades, relearn rules when due, and post the weekly report when due."""
+        if not self.cfg.enabled:
+            return
+        due = _parse(self.last_learn)
+        if due is None or now - due >= timedelta(hours=self.cfg.relearn_hours):
+            self.relearn(now)
+        self._weekly(now)
+
+    def relearn(self, now: datetime) -> None:
+        trips = self.trips()
+        self._judge_closed(trips, now)
+        self._prune(now)
+        if self.cfg.learn_rules:
+            self.candidates, self.note = learn_rules(trips, self.cfg)
+            self._update_rules(now)
+        self.last_learn = _iso(now)
+        self.save()
+
+    def _judge_closed(self, trips: list[RoundTrip], now: datetime) -> None:
+        for rt in trips:
+            key = f"{rt.mint}@{rt.opened.isoformat()}"
+            if rt.closed is None or key in self.handled:
+                continue
+            self.handled.add(key)
+            if postmortem(rt, self.cfg.rug_loss_pct) == "rug":
+                info = self.watched.get(rt.mint, {})
+                why = "liquidity pulled" if "liquidity pulled" in rt.kinds else f"lost {abs(rt.pct):.0f}%"
+                self.remember(rt.mint, rt.symbol, why, now, info.get("links"), info.get("deployer"))
+            self.watched.pop(rt.mint, None)
+
+    def _update_rules(self, now: datetime) -> None:
+        valid = {r.id: r for r in self.candidates}
+        for r in self.rules:
+            if r.status != "active":
+                continue
+            if why := self._retire_reason(r):
+                r.status, r.retired_why = "retired", why
+                log.warning("Lesson retired: %s (%s)", r.describe(), why)
+            elif (_parse(r.expires_at) or now) <= now:
+                if r.id in valid:  # still holds up on the newer data: another period
+                    fresh = valid[r.id]
+                    fresh.status, fresh.activated_at = "active", r.activated_at
+                    fresh.expires_at = _iso(now + timedelta(days=self.cfg.expiry_days))
+                    self.rules[self.rules.index(r)] = fresh
+                else:
+                    r.status, r.retired_why = "retired", "expired and no longer holds up on the newer trades"
+        if not self.cfg.auto_apply:
+            return
+        active = [r for r in self.rules if r.status == "active"]
+        retired = {r.id for r in self.rules if r.status == "retired"}
+        for c in self.candidates:
+            if len(active) >= self.cfg.max_active:
+                break
+            # One rule per feature and lane, and an all-lanes rule covers that feature's lane rules.
+            if c.id in retired or any(a.feature == c.feature and (a.lane == c.lane or "*" in (a.lane, c.lane))
+                                      for a in active):
+                continue
+            c.status, c.activated_at = "active", _iso(now)
+            c.expires_at = _iso(now + timedelta(days=self.cfg.expiry_days))
+            self.rules.append(c)
+            active.append(c)
+            log.warning("Lesson learned, rule on: %s -> %s (%s)", c.describe(),
+                        "skip" if c.action == "skip" else "half size", c.stats_text())
+
+    def _retire_reason(self, rule: Rule) -> str | None:
+        """A skip rule whose skipped coins (followed in the scan log) did fine is retired."""
+        if rule.action != "skip" or self.scan_log is None:
+            return None
+        from .scanlog import load_rows
+
+        marker = f"learned rule {rule.id}:"
+        rets = [v for v in (_f(r.get("ret_1h")) for r in load_rows(self.scan_log)
+                            if marker in (r.get("outcome") or "")) if v is not None]
+        if len(rets) >= self.cfg.retire_min_skipped and _mean(rets) >= self.cfg.retire_avg_ret_1h:
+            return f"the {len(rets)} coins it skipped averaged {_mean(rets):+.1f}% in their first hour"
+        return None
+
+    # the report
+    def report(self, now: datetime) -> list[str]:
+        trips = self.trips()
+        s = summarize(trips, self.cfg.rug_loss_pct)
+        out = ["What went wrong (closed losing trades):"] + s.lines()
+        for rt, label in s.recent[:5]:
+            out.append(f"  - {rt.symbol}: {label}, {rt.pct:+.0f}% (${rt.pnl:+.2f}), {rt.opened:%Y-%m-%d %H:%M}")
+        out.append("")
+        actors = [a for a in self.actors.values() if a.kind != "mint"]
+        out.append(f"Remembered bad actors: {len(actors)} (plus {len(self.actors) - len(actors)} rugged coin(s))")
+        for a in sorted(actors, key=lambda a: a.at, reverse=True)[:10]:
+            out.append(f"  - {a.label()}: behind {a.symbol} ({a.reason}), {a.at[:10]}")
+        out.append("")
+        active = [r for r in self.rules if r.status == "active"]
+        out.append(f"Learned rules: {len(active)} on" + ("" if self.cfg.auto_apply else " (auto_apply is off: shown only)"))
+        for r in active:
+            out.append(f"  ON  {'skip' if r.action == 'skip' else 'half size'}: {r.describe()} until "
+                       f"{(r.expires_at or '')[:10]}; {r.stats_text()}")
+        for r in [r for r in self.rules if r.status == "retired"][-5:]:
+            out.append(f"  OFF {r.describe()}: {r.retired_why}")
+        waiting = [c for c in self.candidates if c.id not in {r.id for r in self.rules}]
+        for c in waiting[:3]:
+            out.append(f"  passed, not on (max {self.cfg.max_active} on): {c.describe()}; {c.stats_text()}")
+        out.append(f"  {self.note or 'not learned yet'}")
+        out.append("Rules are tested on trades the learner never saw, but many rules are tried, so a pass can still be "
+                   "luck; each expires unless it keeps holding up. Lessons only skip or shrink buys.")
+        return out
+
+    def _weekly(self, now: datetime) -> None:
+        if not self.cfg.weekly_post or self.poster is None:
+            return
+        if now.weekday() != self.cfg.weekly_post_weekday or now.hour != self.cfg.weekly_post_hour_utc:
+            return
+        week = now.strftime("%G-W%V")
+        if self.last_post == week:
+            return
+        lines = self.report(now)
+        text = "\n".join(lines)
+        embed = {"title": "What I learned this week", "description": text[:4000], "color": 0x5865F2,
+                 "footer": {"text": "Lessons only skip or shrink buys; they never loosen a safety check."}}
+        try:
+            if self.poster(embed):
+                self.last_post = week
+                self.save()
+        except Exception as exc:
+            log.warning("Weekly lessons post failed: %s", exc)

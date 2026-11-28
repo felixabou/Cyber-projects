@@ -10,6 +10,7 @@ import logging
 import os
 import signal
 import sys
+from typing import Any
 from pathlib import Path
 
 from .agent import Agent
@@ -328,8 +329,9 @@ def build_agent(cfg: Config, with_feed: bool = True) -> tuple[Agent, PumpPortalF
         else:
             log.warning("Discord caller off: set the %s environment variable to your Discord webhook URL",
                         cfg.caller.webhook_env)
+    lessons = build_lessons(cfg, caller)
     return Agent(cfg, market, safety, executor, pf, newscheck=newscheck, scanlog=scanlog, regime=regime,
-                 history=history, caller=caller, kols=kols, memeos=memeos, telemetry=telemetry, guard=guard, launch_scan=launch_scan, analytics=analytics,
+                 history=history, lessons=lessons, caller=caller, kols=kols, memeos=memeos, telemetry=telemetry, guard=guard, launch_scan=launch_scan, analytics=analytics,
                  profiler=profiler, route_check=route_check, multichain=dex, copy_tracker=copy_tracker,
                  longterm=longterm, chain_safety=chain_safety), feed
 
@@ -424,6 +426,42 @@ class Engine:
             self.feed.stop()
         if self.lock is not None:
             self.lock.release()
+
+
+def build_lessons(cfg: Config, caller: Any = None) -> Any:
+    """lessons.Lessons for the agent (None when lessons.enabled is false)."""
+    lc = cfg.lessons
+    if not lc.enabled:
+        return None
+    from .lessons import DeployerLookup, Lessons
+
+    poster = None
+    if caller is not None and lc.weekly_post:
+        poster = lambda embed: caller.webhook.post(embeds=[embed])  # noqa: E731
+    lessons = Lessons(lc, cfg.agent.trades_csv, Path(cfg.agent.state_file).parent, cfg.agent.scan_log_file,
+                      deployer=DeployerLookup() if lc.resolve_deployer else None, poster=poster)
+    active = sum(1 for r in lessons.rules if r.status == "active")
+    log.info("Lessons on: %d remembered bad actor(s), %d learned rule(s) on%s; read them with `memecoin-agent lessons`",
+             len(lessons.actors), active, "" if lc.auto_apply else " (auto_apply off: learned rules are shown only)")
+    return lessons
+
+
+def cmd_lessons(args: argparse.Namespace, cfg: Config) -> None:
+    from .lessons import Lessons
+
+    now = utcnow()
+    if args.forget:
+        lessons = Lessons(cfg.lessons, cfg.agent.trades_csv, Path(cfg.agent.state_file).parent, cfg.agent.scan_log_file)
+        n = lessons.forget(args.forget)
+        print(f"Forgot {n} remembered bad actor(s) matching {args.forget}. Stop the agent before forgetting, or "
+              f"restart it after: a running agent keeps what it had in memory." if n else
+              f"Nothing remembered matches {args.forget}.")
+        return
+    # Judge the newest trades and learn again, exactly as the running agent would, without writing its file.
+    lessons = Lessons(cfg.lessons, cfg.agent.trades_csv, Path(cfg.agent.state_file).parent, cfg.agent.scan_log_file,
+                      read_only=True)
+    lessons.relearn(now)
+    print("\n".join(lessons.report(now)))
 
 
 def cmd_run(args: argparse.Namespace, cfg: Config) -> None:
@@ -859,6 +897,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--reset", action="store_true", help="zero the totals since the last reset")
     p.add_argument("--dir", default=None, help="state directory (default: next to agent.state_file)")
     p.set_defaults(func=cmd_blocked)
+
+    p = sub.add_parser("lessons", help="what the agent learned from its own mistakes: post-mortems, bad actors, rules")
+    p.add_argument("--forget", metavar="VALUE", help="forget a remembered deployer, website, X account or coin")
+    p.set_defaults(func=cmd_lessons)
 
     p = sub.add_parser("scans", help="what the scan-everything log says: which filters block winners, which let rugs through")
     p.add_argument("--file", default=None, help="a scans.csv (default: agent.scan_log_file)")
