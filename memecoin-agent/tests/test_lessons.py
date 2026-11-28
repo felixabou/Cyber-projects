@@ -212,7 +212,9 @@ def test_a_skip_rule_is_retired_when_the_coins_it_skipped_did_fine(tmp_path):
     ls.rules = [rule]
     for i in range(12):  # skipped at $1.00, each worth $1.30 an hour later
         ls.judge(make_snap(mint=f"X{i}", price_usd=1.0, price_change_m5=60.0), "momentum", 0.7, NOW + timedelta(minutes=i))
-    ls.follow(NOW + timedelta(hours=2), lambda mints: {m: make_snap(mint=m, price_usd=1.3) for m in mints})
+    for i in range(12):
+        at = NOW + timedelta(hours=1, minutes=i)
+        ls.follow(at, lambda mints: {m: make_snap(mint=m, price_usd=1.3, fetched_at=at) for m in mints})
     write_files(tmp_path, [])
     ls.relearn(NOW + timedelta(hours=2))
     assert rule.status == "retired" and "averaged +30.0% in the hour after it skipped them" in rule.retired_why
@@ -435,7 +437,9 @@ def test_frozen_rules_are_scored_on_what_they_actually_did(tmp_path):
         ls.judge(make_snap(mint=mint, price_usd=1.0, buys_h1=400, sells_h1=500, price_change_m5=1.0), "momentum", 0.7,
                  on + timedelta(hours=1 + i))
     prices = {"S1": 0.7, "S2": 0.9, "C": 1.12}
-    ls.follow(NOW + timedelta(days=1), lambda ms: {m: make_snap(mint=m, price_usd=prices[m]) for m in ms if m in prices})
+    for hour in range(12, 16):
+        at = NOW + timedelta(hours=hour)
+        ls.follow(at, lambda ms: {m: make_snap(mint=m, price_usd=prices[m], fetched_at=at) for m in ms if m in prices})
     text = "\n".join(ls.report(NOW + timedelta(days=1)))
     # A lost $8 and B $4 at half size: full size would have lost $16 and $8, so halving saved $12
     assert "since switched on: 2 trades bought at half size averaged -30.0%; halving saved $12.00 (too few" in text
@@ -469,14 +473,15 @@ def test_a_skip_is_measured_from_its_own_moment_and_counted_once(tmp_path):
     skips = [d for d in ls.decisions if d["kind"] == "skip"]
     assert len(skips) == 1 and skips[0]["at"] == ten_fifty.isoformat() and skips[0]["price"] == 2.0
     assert ls.follow(NOW + timedelta(minutes=100), lambda ms: {}) == 0  # not an hour after the skip yet
-    ls.follow(NOW + timedelta(minutes=111), lambda ms: {m: make_snap(mint=m, price_usd=1.0) for m in ms})
+    at = NOW + timedelta(minutes=111)
+    ls.follow(at, lambda ms: {m: make_snap(mint=m, price_usd=1.0, fetched_at=at) for m in ms})
     assert skips[0]["ret_1h"] == -50.0  # $2.00 at the skip -> $1.00 an hour later, nothing from before 10:50
     ls2 = lessons(tmp_path)
     ls2.rules = [rule]
     ls2.judge(make_snap(mint="Y", price_change_m5=60.0), "momentum", 0.7, NOW + timedelta(hours=3))
-    ls2.follow(NOW + timedelta(hours=5), lambda ms: {})  # no price an hour later: gone, counted but never averaged
+    ls2.follow(NOW + timedelta(hours=5), lambda ms: pytest.fail("expired decisions must not request a quote"))
     y = next(d for d in ls2.decisions if d["mint"] == "Y")
-    assert y["gone"] and y["ret_1h"] is None
+    assert y["missed_1h"] and y["ret_1h"] is None
 
 
 def test_the_agent_records_what_it_actually_applied_at_the_fill(tmp_path):
@@ -496,3 +501,49 @@ def test_the_agent_records_what_it_actually_applied_at_the_fill(tmp_path):
     assert abs(buys["HOT"]["full_usd"] - 2 * hot_fill.usd_value) < 0.02
     assert buys["CALM"]["rules"] == [] and buys["CALM"]["full_usd"] is None
     assert [d["mint"] for d in ls.decisions if d["kind"] == "skip"] == ["SKIPME"]
+
+
+def test_missing_or_stale_quote_retries_after_restart(tmp_path):
+    ls = lessons(tmp_path)
+    _halved(ls, "A", 0)
+    target = NOW + timedelta(hours=1)
+    ls.follow(target, lambda _: {})
+    ls = lessons(tmp_path)
+    ls.follow(target + timedelta(minutes=1), lambda _: {"A": make_snap(price_usd=3, fetched_at=NOW)})
+    assert ls.decisions[0]["ret_1h"] is None
+    end = target + timedelta(minutes=5)
+    ls.follow(end, lambda _: {"A": make_snap(price_usd=1.2, fetched_at=end)})
+    assert lessons(tmp_path).decisions[0]["observed_at"] == end.isoformat()
+    assert ls.decisions[0]["ret_1h"] == 20
+
+
+def test_delayed_quote_cannot_be_counted_as_hourly(tmp_path):
+    ls = lessons(tmp_path)
+    _halved(ls, "A", 0)
+    target = NOW + timedelta(hours=1)
+    late = NOW + timedelta(hours=8)
+    ls.follow(target, lambda _: {"A": make_snap(price_usd=2, fetched_at=late)})
+    ls.follow(late, lambda _: pytest.fail("window expired"))
+    decision = lessons(tmp_path).decisions[0]
+    assert decision["missed_1h"] and decision["ret_1h"] is None
+
+
+def test_halving_matches_exact_reentry(tmp_path):
+    ls = lessons(tmp_path)
+    first = trip(-50)
+    first.closed = NOW + timedelta(seconds=20)
+    second = trip(25, hours=1 / 60)
+    _halved(ls, "M", 1 / 60)
+    assert ls._halving(ls.decisions, [first, second]) == (1, -5, [25])
+    assert ls._halving(ls.decisions, [first]) == (0, 0, [])
+
+def test_old_hourly_observations_are_preserved_but_excluded(tmp_path):
+    ls = lessons(tmp_path)
+    _halved(ls, "A", 0)
+    ls.decisions[0].update(ret_1h=100, gone=False)
+    ls.save()
+    ls = lessons(tmp_path)
+    ls.follow(NOW + timedelta(hours=8), lambda _: pytest.fail("expired observation"))
+    d = lessons(tmp_path).decisions[0]
+    assert d["unverified_ret_1h"] == 100 and d["missed_1h"]
+    assert d["ret_1h"] is None and ls._bought_since(NOW) == []

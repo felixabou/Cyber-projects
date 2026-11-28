@@ -457,7 +457,8 @@ The track record above is about groups of coins. Lessons are about **our own tra
    trade bought at full size, for example while `auto_apply` is off, is never credited). For a skip rule it shows
    the skipped coins' return in the hour after the skip, from the skip's own price, next to the coins bought
    meanwhile, measured the same way an hour after each buy. A coin skipped again on later scans counts once, and a
-   coin with no price an hour later is counted but not averaged. A combined line covers all the rules that are on,
+   coin without a quote fetched 60 to 65 minutes after the decision is counted as missed. Missing quotes are retried
+   during that window. Earlier records without a quote timestamp are excluded from hourly averages. A combined line covers all the rules that are on,
    each trade or coin counted once. Retiring a skip rule uses the same records.
 
    A rule that passed validation switches on by itself (`lessons.auto_apply`, in paper and live); the final period

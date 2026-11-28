@@ -475,7 +475,7 @@ class Lessons:
         # What lessons actually did, recorded when it happened, and the hour after: {"kind": "skip" / "buy", "rules":
         # rule ids applied (a buy's halving rules; empty = full size), "mint", "symbol", "at", "price" (at the decision),
         # "full_usd" / "actual_usd" (a buy), "ret_1h" (price an hour after the decision vs then; None until measured),
-        # "gone" (no price an hour later)}. The "since switched on" report and rule retirement read only these.
+        # "observed_at" (quote time) or "missed_1h" (window expired)}. The "since switched on" report and rule retirement read only these.
         self.decisions: list[dict[str, Any]] = []
         self.last_learn: str | None = None
         self.last_post: str | None = None
@@ -502,6 +502,12 @@ class Lessons:
         self.watched = dict(d.get("watched") or {})
         self.handled = set(d.get("handled") or [])
         self.decisions = [x for x in d.get("decisions") or [] if isinstance(x, dict)]
+        for decision in self.decisions:
+            # Old observations have no verifiable quote time. Preserve their values for audit.
+            decision.pop("gone", None)
+            if decision.get("ret_1h") is not None and not decision.get("observed_at"):
+                decision["unverified_ret_1h"] = decision["ret_1h"]
+                decision["ret_1h"] = None
         self.last_learn, self.last_post = d.get("last_learn"), d.get("last_post")
 
     def save(self) -> None:
@@ -547,7 +553,7 @@ class Lessons:
         if now is not None:
             self.decisions.append({"kind": "buy", "rules": list(rules), "mint": snap.mint, "symbol": snap.symbol,
                                    "chain": snap.chain, "at": _iso(now), "price": price or snap.price_usd,
-                                   "full_usd": full_usd, "actual_usd": actual_usd, "ret_1h": None, "gone": False})
+                                   "full_usd": full_usd, "actual_usd": actual_usd, "ret_1h": None})
         try:
             who = self._deployer_of(snap)
         except Exception as exc:
@@ -637,25 +643,43 @@ class Lessons:
             if d.get("kind") == "skip" and d.get("mint") == snap.mint and rule.id in d.get("rules", []):
                 return
         self.decisions.append({"kind": "skip", "rules": [rule.id], "mint": snap.mint, "symbol": snap.symbol,
-                               "chain": snap.chain, "at": _iso(now), "price": snap.price_usd, "ret_1h": None,
-                               "gone": False})
+                               "chain": snap.chain, "at": _iso(now), "price": snap.price_usd, "ret_1h": None})
         self.save()
 
     def follow(self, now: datetime, fetch: Callable[[list[str]], dict[str, TokenSnapshot]], limit: int = 50) -> int:
-        """Price each recorded decision an hour after it was made: the return from the decision's own price."""
-        due = [d for d in self.decisions if d.get("ret_1h") is None and not d.get("gone")
-               and (_parse(d.get("at")) or now) + timedelta(hours=1) <= now][:limit]
-        if not due:
-            return 0
-        snaps = fetch(list(dict.fromkeys(d["mint"] for d in due)))
-        for d in due:
-            s, p0 = snaps.get(d["mint"]), float(d.get("price") or 0)
-            if s is not None and s.price_usd > 0 and p0 > 0:
-                d["ret_1h"] = round((s.price_usd / p0 - 1) * 100, 2)
-            else:
-                d["gone"] = True  # no price an hour later: pool gone or delisted (counted, never averaged)
-        self.save()
-        return len(due)
+        """Sample a current quote between 60 and 65 minutes after the decision."""
+        due = []
+        changed = False
+        window = timedelta(minutes=5)
+        for d in self.decisions:
+            if d.get("ret_1h") is not None or d.get("missed_1h"):
+                continue
+            at = _parse(d.get("at"))
+            if at is None:
+                continue
+            target = at + timedelta(hours=1)
+            if now > target + window:
+                d["missed_1h"] = True
+                changed = True
+            elif now >= target:
+                due.append((d, target))
+
+        # Missing quotes must not monopolize a limited batch.
+        due.sort(key=lambda item: item[0].get("last_attempt_at", ""))
+        batch = due[:limit]
+        if batch:
+            snaps = fetch(list(dict.fromkeys(d["mint"] for d, _ in batch)))
+            for d, target in batch:
+                d["last_attempt_at"] = _iso(now)
+                snap = snaps.get(d["mint"])
+                price = _f(d.get("price"))
+                if (snap and price and price > 0 and snap.price_usd > 0
+                        and target <= snap.fetched_at <= target + window):
+                    d["observed_at"] = _iso(snap.fetched_at)
+                    d["ret_1h"] = round((snap.price_usd / price - 1) * 100, 2)
+        if batch or changed:
+            self.save()
+        return len(batch)
 
     # learning
     def tick(self, now: datetime) -> None:
@@ -782,7 +806,7 @@ class Lessons:
     def _trip_for(d: dict[str, Any], trips: list[RoundTrip]) -> RoundTrip | None:
         at = _parse(d.get("at"))
         for t in trips:
-            if t.mint == d.get("mint") and at is not None and abs((t.opened - at).total_seconds()) < 120:
+            if t.mint == d.get("mint") and t.opened == at:
                 return t
         return None
 
@@ -816,14 +840,14 @@ class Lessons:
                     f"{'saved' if saved >= 0 else 'cost'} ${abs(saved):,.2f}" + (" (too few to say much)" if n < 5 else ""))
         skips = self._decided("skip", [rule])
         rets = [d["ret_1h"] for d in skips if d.get("ret_1h") is not None]
-        gone = sum(1 for d in skips if d.get("gone"))
+        missed = sum(1 for d in skips if d.get("missed_1h"))
         if not rets:
             return ("no skipped coin measured yet (each is priced an hour after the skip)"
-                    + (f"; {gone} had no price an hour later" if gone else ""))
+                    + (f"; {missed} missed the one-hour quote window" if missed else ""))
         bought = self._bought_since(since)
         return (f"{len(rets)} skipped coins averaged {_mean(rets):+.1f}% in the hour after the skip vs "
                 f"{_mean(bought):+.1f}% for the {len(bought)} coins bought meanwhile (an hour after each buy)"
-                + (f"; {gone} had no price an hour later" if gone else "")
+                + (f"; {missed} missed the one-hour quote window" if missed else "")
                 + (" (too few to say much)" if len(rets) < 10 else ""))
 
     def _since_on_all(self, rules: list[Rule], trips: list[RoundTrip]) -> str:
