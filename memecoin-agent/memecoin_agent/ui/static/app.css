@@ -286,9 +286,10 @@ td.nowrap { white-space: nowrap; }
 
 /* Open positions: expandable rows */
 .avatar {
-  width: 30px; height: 30px; border-radius: 9px; flex: none;
+  width: 30px; height: 30px; border-radius: 9px; flex: none; position: relative; overflow: hidden;
   display: grid; place-items: center; font: 600 11px var(--mono); color: #fff; text-transform: uppercase;
 }
+.avatar-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: inherit; }
 .avatar-0 { background: var(--av-0); } .avatar-1 { background: var(--av-1); } .avatar-2 { background: var(--av-2); }
 .avatar-3 { background: var(--av-3); } .avatar-4 { background: var(--av-4); } .avatar-5 { background: var(--av-5); }
 .avatar-6 { background: var(--av-6); } .avatar-7 { background: var(--av-7); }
@@ -303,7 +304,7 @@ tr.pos:focus-visible { outline-offset: -2px; }
 }
 tr.pos.open .chev { transform: rotate(45deg); }
 tr.pos-detail td { background: var(--surface-2); padding: 0; }
-.positions .token-row { flex-wrap: nowrap; }
+.positions .token-row, .token-row:has(> .avatar) { flex-wrap: nowrap; }
 .positions td.reason { min-width: 220px; }
 .positions td.reason .small { display: none; }  /* the review note moves to the row's details */
 .pos-detail-note { flex-basis: 100%; color: var(--text-2); }

@@ -688,10 +688,21 @@ function planCell(p, v) {
 const openRows = new Set();
 const AVATARS = 8;
 
+// A token's logo (served by our own server, since the CSP allows no other image hosts) over a
+// colored letter badge. A logo that fails to load is remembered, so refreshes don't retry it and
+// the badge shows instead.
+const brokenImages = new Set();
+
 function avatar(p) {
   let hash = 0;
   for (const ch of p.mint || p.symbol || "") hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
-  return h("span", { class: `avatar avatar-${hash % AVATARS}`, "aria-hidden": "true", text: (p.symbol || "?").slice(0, 2) });
+  const img = p.has_image && p.mint && !brokenImages.has(p.mint)
+    ? h("img", { class: "avatar-img", alt: "", loading: "lazy", decoding: "async",
+      src: `/api/token-image?mint=${encodeURIComponent(p.mint)}&token=${encodeURIComponent(TOKEN)}`,
+      onerror: (e) => { brokenImages.add(p.mint); e.currentTarget.remove(); } })
+    : null;
+  return h("span", { class: `avatar avatar-${hash % AVATARS}`, "aria-hidden": "true" },
+    h("span", { text: (p.symbol || "?").slice(0, 2) }), img);
 }
 
 function toggleRow(mint) {
@@ -822,7 +833,7 @@ function renderScanner(v) {
     ? `Last scan ${ago(v.scan.at, v.now)} · ${all.length} candidates · ${passed} passed filters · scans every ${duration(v.scan.every_s / 60)}`
     : "No scan yet";
   replace($("#scan-table"), table([
-    { label: "Token", render: (c) => h("div", { class: "token-row" }, tokenCell(c.symbol, c.mint, c.url),
+    { label: "Token", render: (c) => h("div", { class: "token-row" }, avatar(c), tokenCell(c.symbol, c.mint, c.url),
       c.chain && c.chain !== "solana" ? h("span", { class: "pill pill-chain", text: CHAIN_LABELS[c.chain] || c.chain }) : null) },
     { label: "Score", num: true, render: (c) => num(c.score) },
     { label: "Liquidity", num: true, render: (c) => usd(c.liquidity_usd, { compact: true }) },

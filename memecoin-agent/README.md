@@ -666,7 +666,7 @@ automatically; `--no-browser` and `--port` change that.
 - **Overview**:
   - equity, today's PnL, realized and unrealized PnL, cash and session win rate;
   - an equity chart (1H / 24H / 7D / All) with a hover readout and a table view;
-  - open positions, with each one's exit plan, liquidity change since entry and LarpCheck verdict; click a row for its actions (the **Agent** switch, sell 25%, 50% or all);
+  - open positions, with each token's logo (from DexScreener; a letter badge when there is none), its exit plan, liquidity change since entry and LarpCheck verdict; click a row for its actions (the **Agent** switch, sell 25%, 50% or all);
   - how close you are to each risk limit;
   - live activity: the latest buys, sells, scans and warnings from the log;
   - recent trades.
