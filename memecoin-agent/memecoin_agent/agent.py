@@ -155,7 +155,7 @@ class Agent:
             if self.lessons is not None:
                 try:
                     self.lessons.tick(now)
-                    self.lessons.follow(now, self._fetch)  # price each skip and buy an hour after it was decided
+                    self.lessons.follow(now, self._lesson_quotes)  # price each skip and buy an hour after it was decided
                 except Exception as exc:
                     log.warning("Lessons failed: %s", exc)
             scan_every = 1 if self.cfg.sniper.enabled else self.cfg.agent.scan_every_ticks
@@ -196,7 +196,10 @@ class Agent:
         pos = self.pf.positions.get(mint)
         return canonical_chain(pos.chain if pos is not None else self.chains.get(mint, "solana"))
 
-    def _fetch(self, mints: list[str], any_quote: bool = False) -> dict[str, TokenSnapshot]:
+    def _lesson_quotes(self, chain: str, mints: list[str]) -> dict[str, TokenSnapshot]:
+        return self._fetch(mints, saved_chain=chain)
+
+    def _fetch(self, mints: list[str], any_quote: bool = False, *, saved_chain: str | None = None) -> dict[str, TokenSnapshot]:
         """Snapshots for Solana mints from the market (with its discovery wrappers), and for tokens on
         other chains (copy trades, long-term holds, manual trades) from DexScreener directly.
         any_quote, or a held position in ANY_QUOTE_LANES: a Solana token's most liquid pair in any quote."""
@@ -204,7 +207,7 @@ class Agent:
             return {}
         groups: dict[tuple[str, bool], list[str]] = {}
         for m in mints:
-            chain, pos = canonical_chain(self.chain_of(m)), self.pf.positions.get(m)
+            chain, pos = canonical_chain(saved_chain or self.chain_of(m)), self.pf.positions.get(m)
             loose = chain == "solana" and (any_quote or (pos is not None and pos.lane in ANY_QUOTE_LANES))
             groups.setdefault((chain, loose), []).append(m)
         out: dict[str, TokenSnapshot] = {}

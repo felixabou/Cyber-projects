@@ -464,7 +464,11 @@ The track record above is about groups of coins. Lessons are about **our own tra
    A rule that passed validation switches on by itself (`lessons.auto_apply`, in paper and live); the final period
    doesn't decide that either. It **skips** matching coins when its learning trades averaged below −15%, and
    **halves** their size otherwise. At most 3 rules are on at a time. Each
-   expires after 14 days and is renewed only if it still holds up on the newer trades. A skip rule is retired early
+   expires after 14 days. Renewal requires another validation pass and at least `min_matched_test` newly measured
+   decisions since activation or the last renewal (four by default). Skipped coins must have lost value on average
+   over the next hour, or halving must have saved money on closed trades. With too few outcomes, the rule switches
+   to observation only. Its hypothetical matches appear separately in the report and never change order sizes.
+   Existing rules without a saved evaluation cutoff also switch to observation at expiry. A skip rule is retired early
    when the coins it skipped (followed in the scan log) averaged +5% or better in their first hour.
 
 Several rules share the validation test (the report says how many), so one can pass by luck. That's why every rule has an expiry, a
