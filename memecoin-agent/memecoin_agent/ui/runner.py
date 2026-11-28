@@ -271,9 +271,9 @@ class AgentRunner:
                         a.tick_errors += 1
                         log.exception("Tick failed")
                     self.equity.add(a.clock(), a.pf.equity_usd())
-                    self._record()  # after trading, inside the sleep budget: never delays exits
                     self._publish()
                     self._notify()
+                    self._record()  # publish fresh marks before optional recorder network I/O
                     if self.max_ticks is not None and a.ticks >= self.max_ticks:
                         break
                 self._wake.wait(timeout=max(0.0, next_tick - time.monotonic()))
@@ -329,10 +329,13 @@ class AgentRunner:
             except queue.Empty:
                 return
             try:
-                fut.set_result(self._execute(action, **kwargs))
+                result = self._execute(action, **kwargs)
             except Exception as exc:
+                self._publish()
                 fut.set_exception(exc)
-            self._publish()
+            else:
+                self._publish()  # the next /api/view must include this fill when control returns
+                fut.set_result(result)
             self._notify()  # manual sells get their alerts now, not after the next tick
 
     def _execute(self, action: str, **kw: Any) -> dict[str, Any]:
@@ -444,7 +447,9 @@ class AgentRunner:
                 "secure_price_usd": p.entry_price_usd * (1 + pe.secure_at_pct / 100),
                 "runner_peak_usd": p.runner_peak_usd or None,
                 "runner_below_peak_pct": (1 - p.last_price_usd / p.runner_peak_usd) * 100 if p.secured and p.runner_peak_usd else None,
-                "url": f"https://dexscreener.com/{p.chain}/{p.pair_address}" if not self.synthetic else None,
+                "pair_address": p.pair_address, "token_amount": p.token_amount,
+                "proceeds_usd": p.proceeds_usd,
+                "url": f"https://dexscreener.com/{p.chain}/{p.pair_address}" if p.pair_address and not self.synthetic else None,
                 "opened_at": _iso(p.opened_at), "held_minutes": (now - p.opened_at).total_seconds() / 60,
                 "max_hold_minutes": e.max_hold_minutes,
                 "entry_price_usd": p.entry_price_usd, "price_usd": p.last_price_usd,

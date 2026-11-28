@@ -126,7 +126,9 @@
         <div id="lookup-results" class="table-wrap"></div>
       </section>
       <section id="buy-card" class="card" hidden>
-        <div class="card-head"><h2 id="buy-title">Buy</h2><a id="buy-link" class="muted" target="_blank" rel="noopener noreferrer"></a></div>
+        <div class="card-head"><h2 id="buy-title">Buy</h2><div class="row-actions">
+          <button id="buy-position" class="btn" type="button" hidden>Chart &amp; position</button>
+          <a id="buy-link" class="muted" target="_blank" rel="noopener noreferrer"></a></div></div>
         <div id="buy-facts" class="buy-facts"></div>
         <form id="buy-form" class="buy-form" novalidate>
           <label class="field"><span>Amount (USD of paper cash)</span>
@@ -257,6 +259,20 @@
   </div>
 </div>
 
+  <dialog id="terminal" aria-labelledby="terminal-title">
+    <div class="card-head">
+      <h2 id="terminal-title">Position</h2>
+      <div class="row-actions">
+        <a id="terminal-dex" class="btn" target="_blank" rel="noopener noreferrer">Open in DexScreener ↗</a>
+        <form method="dialog"><button class="btn" autofocus>Close</button></form>
+      </div>
+    </div>
+    <div id="terminal-contract" class="muted"></div>
+    <div id="terminal-metrics" class="tiles"></div>
+    <p id="terminal-source" class="muted"></p>
+    <div id="terminal-chart"></div>
+    <div id="terminal-actions"></div>
+  </dialog>
   <dialog id="confirm" class="dialog">
     <form method="dialog">
       <h2 id="confirm-title">Are you sure?</h2>

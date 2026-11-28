@@ -40,6 +40,8 @@ STATIC_FILES = {
 RANGES = {"1h": timedelta(hours=1), "24h": timedelta(hours=24), "7d": timedelta(days=7)}
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+TERMINAL_CSP = CSP.replace("connect-src 'self';", "connect-src 'self' https://api.dexscreener.com; "
+                           "frame-src https://dexscreener.com;")
 MAX_BODY = 64 * 1024
 
 
@@ -193,7 +195,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             html = (STATIC_DIR / "index.html").read_text(encoding="utf-8").replace("__UI_TOKEN__", srv.token)
             self._send(200, html.encode(), "text/html; charset=utf-8",
-                       {"Content-Security-Policy": CSP, "X-Frame-Options": "DENY"})
+                       {"Content-Security-Policy": TERMINAL_CSP, "X-Frame-Options": "DENY"})
         elif path in ("/share", "/share/"):
             html = (STATIC_DIR / "share.html").read_text(encoding="utf-8").replace(
                 "__SHARE_TOKEN__", srv.share_token)
