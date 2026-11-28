@@ -31,7 +31,7 @@ function h(tag, attrs, ...children) {
     if (v === null || v === undefined || v === false) continue;
     if (k === "class") el.className = v;
     else if (k === "text") el.textContent = v;
-    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k.startsWith("on")) on(el, k.slice(2), v);
     else el.setAttribute(k, v === true ? "" : v);
   }
   for (const c of children.flat()) {
@@ -39,6 +39,82 @@ function h(tag, attrs, ...children) {
     el.append(c instanceof Node ? c : document.createTextNode(String(c)));
   }
   return el;
+}
+
+// Handlers live on the element (el._on), behind one dispatcher per event type, so morph() can hand an
+// updated handler to a kept element instead of rebuilding it.
+function dispatch(e) {
+  const f = this._on && this._on[e.type];
+  if (f) return f.call(this, e);
+}
+function on(el, type, fn) {
+  el._on = el._on || {};
+  el._on[type] = fn;
+  el._bound = el._bound || new Set();
+  if (!el._bound.has(type)) { el.addEventListener(type, dispatch); el._bound.add(type); }
+}
+
+// Patch the live DOM to match freshly built nodes, touching only what changed. The view refreshes every
+// two seconds; patching keeps focus, open rows, hover and scroll where they are and lets changed numbers
+// flash instead of the whole table blinking. Children with a data-key are matched by key (rows of
+// positions, log lines), the rest by position.
+function flash(el) {
+  el.classList.remove("changed");
+  void el.offsetWidth;  // restart the animation
+  el.classList.add("changed");
+}
+function sameNode(a, b) {
+  if (a.nodeType !== b.nodeType) return false;
+  if (a.nodeType !== 1) return true;
+  return a.tagName === b.tagName && (a.dataset ? a.dataset.key || "" : "") === (b.dataset ? b.dataset.key || "" : "");
+}
+function morph(cur, next) {
+  for (const { name } of [...cur.attributes]) {
+    if (!next.hasAttribute(name) && !(name === "class" && cur.classList.contains("changed"))) cur.removeAttribute(name);
+  }
+  for (const { name, value } of next.attributes) {
+    if (name === "style") {  // through the CSSOM: the CSP blocks setting a style attribute
+      if (cur.style.cssText !== next.style.cssText) cur.style.cssText = next.style.cssText;
+    } else if (name === "class") {
+      const keep = cur.classList.contains("changed") ? " changed" : "";
+      if (cur.getAttribute("class") !== value + keep) cur.setAttribute("class", value + keep);
+    } else if (cur.getAttribute(name) !== value) cur.setAttribute(name, value);
+  }
+  if (cur.tagName === "INPUT") {
+    if (cur.checked !== next.checked) cur.checked = next.checked;
+    if (cur !== document.activeElement && cur.value !== next.value) cur.value = next.value;
+  }
+  if (next._on) for (const [type, fn] of Object.entries(next._on)) on(cur, type, fn);
+  else if (cur._on) cur._on = {};
+  morphChildren(cur, [...next.childNodes]);
+}
+function morphChildren(parent, nextList) {
+  const keyed = new Map();
+  for (const c of parent.children) if (c.dataset && c.dataset.key) keyed.set(c.dataset.key, c);
+  let i = 0;
+  for (let n of nextList) {
+    if (!(n instanceof Node)) n = document.createTextNode(String(n));
+    let cur = parent.childNodes[i] || null;
+    const key = n.nodeType === 1 && n.dataset ? n.dataset.key : "";
+    if (key) {
+      const match = keyed.get(key);
+      if (!match) { parent.insertBefore(n, cur); i++; continue; }
+      keyed.delete(key);
+      if (match !== cur) { parent.insertBefore(match, cur); cur = match; }
+    }
+    if (!cur) parent.append(n);
+    else if (sameNode(cur, n)) {
+      if (n.nodeType === 1) morph(cur, n);
+      else if (cur.data !== n.data) {
+        cur.data = n.data;
+        // Flash money values only; durations and counts tick too often to be worth a flash.
+        const cell = /\$/.test(n.data) && cur.parentElement && cur.parentElement.closest("td.num, .tile-value, .hero-value");
+        if (cell) flash(cell);
+      }
+    } else parent.replaceChild(n, cur);
+    i++;
+  }
+  while (parent.childNodes.length > i) parent.lastChild.remove();
 }
 
 const SVGNS = "http://www.w3.org/2000/svg";
@@ -147,7 +223,7 @@ function table(columns, rows, empty) {
     })))));
 }
 function replace(el, ...children) {
-  el.replaceChildren(...children.flat().filter(Boolean));
+  morphChildren(el, children.flat().filter((c) => c !== null && c !== undefined && c !== false && c !== ""));
 }
 
 let toastTimer = null;
@@ -503,7 +579,7 @@ function renderHeader(v) {
 
 // ---------------------------------------------------------------- overview
 function tile(label, value, sub) {
-  return h("div", { class: "card tile" },
+  return h("div", { class: "tile" },
     h("div", { class: "tile-label", text: label }),
     h("div", { class: "tile-value" }, value),
     sub ? h("div", { class: "tile-sub" }, sub) : null);
@@ -527,17 +603,7 @@ function renderOverview(v) {
 
   const free = v.positions.length - v.risk.open_positions;  // dust, runners, long-term and manual don't take a slot
   $("#positions-count").textContent = `${v.risk.open_positions} / ${v.risk.max_open_positions}${free ? ` + ${free} outside the limit` : ""}`;
-  replace($("#positions"), table([
-    { label: "Token", render: (p) => h("div", { class: "token-row" }, tokenCell(p.symbol, p.mint, p.url), positionPills(p)) },
-    { label: "Value", num: true, render: (p) => usd(p.value_usd) },
-    { label: "PnL", num: true, render: (p) => delta(p.pnl_pct, pct(p.pnl_pct)) },
-    { label: "Peak", num: true, render: (p) => pct(p.peak_pct) },
-    { label: "Plan", cls: "reason", render: (p) => planCell(p, v) },
-    { label: "Liquidity", num: true, render: (p) => pct(p.liquidity_change_pct, 0) },
-    { label: "LarpCheck", render: larpCell },
-    { label: "Held", num: true, render: (p) => h("span", { title: p.stage === "runner" ? "Runners have no time stop" : `Time stop at ${duration(p.max_hold_minutes)}` }, duration(p.held_minutes)) },
-    { label: "", render: (p) => positionActions(p) },
-  ], v.positions, "No open positions"));
+  replace($("#positions"), positionsTable(v));
   renderLarpReasons(v.positions);
 
   const r = v.risk;
@@ -577,6 +643,7 @@ function renderOverview(v) {
     ...blockedLines(v.telemetry));
 
   replace($("#recent-trades"), tradesTable(v.trades.slice(0, 8), false));
+  renderMiniFeed();
 }
 
 const LANE_LABELS = { copy: "Copy", lowcap: "Low cap", longterm: "Long-term", manual: "Manual", launch: "Launch", unchecked: "UNCHECKED" };
@@ -613,6 +680,54 @@ function planCell(p, v) {
   }
   return h("span", { title: tip }, text, p.review_note && p.stage !== "securing"
     ? h("div", { class: "muted small", text: p.review_note }) : null);
+}
+
+// Open positions: one row per position, click (or Enter) to open its actions underneath.
+const openRows = new Set();
+const AVATARS = 8;
+
+function avatar(p) {
+  let hash = 0;
+  for (const ch of p.mint || p.symbol || "") hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  return h("span", { class: `avatar avatar-${hash % AVATARS}`, "aria-hidden": "true", text: (p.symbol || "?").slice(0, 2) });
+}
+
+function toggleRow(mint) {
+  if (openRows.has(mint)) openRows.delete(mint); else openRows.add(mint);
+  if (state.view) replace($("#positions"), positionsTable(state.view));
+}
+
+function positionsTable(v) {
+  if (!v.positions.length) return h("div", { class: "empty", text: "No open positions" });
+  const cols = [
+    { label: "Token", render: (p) => h("div", { class: "token-row" }, avatar(p), tokenCell(p.symbol, p.mint, p.url), positionPills(p)) },
+    { label: "Value", num: true, render: (p) => usd(p.value_usd) },
+    { label: "PnL", num: true, render: (p) => delta(p.pnl_pct, pct(p.pnl_pct)) },
+    { label: "Peak", num: true, render: (p) => pct(p.peak_pct) },
+    { label: "Plan", cls: "reason", render: (p) => planCell(p, v) },
+    { label: "Liquidity", num: true, render: (p) => pct(p.liquidity_change_pct, 0) },
+    { label: "LarpCheck", render: larpCell },
+    { label: "Held", num: true, render: (p) => h("span", { title: p.stage === "runner" ? "Runners have no time stop" : `Time stop at ${duration(p.max_hold_minutes)}` }, duration(p.held_minutes)) },
+  ];
+  const rows = v.positions.flatMap((p) => {
+    const open = openRows.has(p.mint);
+    const row = h("tr", { class: `pos${open ? " open" : ""}`, "data-key": p.mint, tabindex: 0, "aria-expanded": open ? "true" : "false",
+      title: open ? null : "Show actions",
+      onclick: (e) => { if (!e.target.closest("a, button, input, label")) toggleRow(p.mint); },
+      onkeydown: (e) => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); toggleRow(p.mint); } } },
+    cols.map((c) => h("td", { class: c.num ? "num" : c.cls || null }, c.render(p))),
+    h("td", { class: "chev-cell" }, h("span", { class: "chev", "aria-hidden": "true" })));
+    if (!open) return [row];
+    return [row, h("tr", { class: "pos-detail", "data-key": `${p.mint}:detail` },
+      h("td", { colspan: cols.length + 1 }, h("div", { class: "pos-detail-inner" },
+        p.review_note ? h("div", { class: "pos-detail-note", text: p.review_note }) : null,
+        h("span", { class: "muted", text: `Cost basis ${usd(p.cost_basis_usd)} · unrealized ${usd(p.unrealized_usd, { sign: true })}` }),
+        positionActions(p))))];
+  });
+  return h("table", { class: "positions" },
+    h("thead", {}, h("tr", {}, cols.map((c) => h("th", { class: c.num ? "num" : null, scope: "col", text: c.label })),
+      h("th", { scope: "col" }, h("span", { class: "sr-only", text: "Actions" })))),
+    h("tbody", {}, rows));
 }
 
 function positionActions(p) {
@@ -930,8 +1045,35 @@ async function pollLog() {
       state.logs = state.logs.slice(-1500);
       state.logAfter = entries[entries.length - 1].id;
       if (state.tab === "activity") renderLog();
+      if (state.tab === "overview") renderMiniFeed();
     }
   } catch { /* the view poll reports connection problems */ }
+}
+
+function feedKind(e) {
+  if (/^BUY\b/.test(e.msg)) return ["buy", "B"];
+  if (/^SELL\b/.test(e.msg)) return [/realized -/.test(e.msg) ? "sell loss" : "sell", "S"];
+  if (e.level !== "INFO" && e.level !== "DEBUG") return ["warn", "!"];
+  return ["info", "·"];
+}
+
+// The last few notable log lines on the overview (buys, sells, scans, warnings), split into a headline
+// and its details. Routine per-position reviews stay in the full log.
+function renderMiniFeed() {
+  const el = $("#mini-feed");
+  if (!el) return;
+  const notable = (e) => /^(BUY|SELL|Scan)\b/.test(e.msg) || (e.level !== "INFO" && e.level !== "DEBUG");
+  const picked = state.logs.filter(notable);
+  const rows = (picked.length ? picked : state.logs).slice(-6).reverse();
+  replace(el, rows.length ? rows.map((e) => {
+    const [kind, mark] = feedKind(e);
+    const [head, ...rest] = e.msg.split(" | ");
+    return h("div", { class: "feed-item", "data-key": String(e.id) },
+      h("span", { class: "feed-time", text: new Date(e.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }),
+      h("span", { class: `feed-icon feed-${kind}`, "aria-hidden": "true", text: mark }),
+      h("div", { class: "feed-msg" }, head, h("span", { class: "feed-source", text: e.source }),
+        rest.length ? h("div", { class: "feed-detail", text: rest.join(" · ") }) : null));
+  }) : h("div", { class: "empty", text: "Nothing logged yet" }));
 }
 
 function renderLog() {
@@ -939,7 +1081,7 @@ function renderLog() {
   const isTrade = (e) => /^(BUY|SELL)\b/.test(e.msg);
   const rows = state.logs.filter((e) => state.logFilter === "all"
     || (state.logFilter === "trades" ? isTrade(e) : e.level !== "INFO" && e.level !== "DEBUG"));
-  replace(el, rows.length ? rows.slice(-600).map((e) => h("div", { class: "log-line" },
+  replace(el, rows.length ? rows.slice(-600).map((e) => h("div", { class: "log-line", "data-key": String(e.id) },
     h("span", { class: "log-time", text: new Date(e.t).toLocaleTimeString() }),
     h("span", { class: `lvl lvl-${e.level}`, text: e.level }),
     h("span", { class: "log-source", text: e.source }),
@@ -1021,7 +1163,12 @@ async function loadSettings() {
 // ---------------------------------------------------------------- equity
 async function pollEquity() {
   try {
-    const { points } = await api(`/api/equity?range=${state.range}&points=2000`);
+    const range = state.range;
+    const { points } = await api(`/api/equity?range=${range}&points=2000`);
+    const last = points.length ? points[points.length - 1] : null;
+    const key = `${range}|${points.length}|${last ? last.join(",") : ""}`;
+    if (key === state.equityKey) return;  // nothing new: leave the chart (and any hover) alone
+    state.equityKey = key;
     state.equity = points;
     if (state.tab === "overview") renderEquity();
   } catch { /* ignore */ }
