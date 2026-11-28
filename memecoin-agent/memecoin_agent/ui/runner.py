@@ -463,6 +463,7 @@ class AgentRunner:
                 if p.entry_liquidity_usd else 0.0,
                 "entry_score": p.entry_score,
                 "dust": p.dust, "larp": p.larp,
+                "has_image": p.mint in a.images,
             })
         positions.sort(key=lambda x: x["opened_at"] or "")
 
