@@ -450,9 +450,15 @@ The track record above is about groups of coins. Lessons are about **our own tra
    Validation filters rules, and several rules share it, so the ones that pass tend to look better there than they
    are. The final period is a fairer estimate, but it still comes from the same past trades. **The numbers to trust
    most are "since switched on"**: once a rule is on, what it does is frozen (renewing it keeps its threshold and
-   action), and the report scores it on trades made after it switched on. For a half-size rule that's the dollars
-   halving saved or cost. For a skip rule it's how the skipped coins did in their first hour (scan log) next to the
-   coins bought meanwhile. There's also a combined line for all the rules that are on.
+   action), and the report scores it on what it actually did after it switched on. Each decision is recorded when
+   it happens: a halved buy with the rules that halved it and its size before and after (taken from the fill), a
+   skip with its moment and price, and every buy with its fill price. An hour after each decision the coin is priced
+   again. For a half-size rule the report shows the dollars halving saved or cost on the trades it really halved (a
+   trade bought at full size, for example while `auto_apply` is off, is never credited). For a skip rule it shows
+   the skipped coins' return in the hour after the skip, from the skip's own price, next to the coins bought
+   meanwhile, measured the same way an hour after each buy. A coin skipped again on later scans counts once, and a
+   coin with no price an hour later is counted but not averaged. A combined line covers all the rules that are on,
+   each trade or coin counted once. Retiring a skip rule uses the same records.
 
    A rule that passed validation switches on by itself (`lessons.auto_apply`, in paper and live); the final period
    doesn't decide that either. It **skips** matching coins when its learning trades averaged below −15%, and

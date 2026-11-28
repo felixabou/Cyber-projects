@@ -472,6 +472,11 @@ class Lessons:
         self.deployer_coins: dict[str, list[str]] = {}  # deployer -> mints seen (shared deployers are not bad actors)
         self.watched: dict[str, dict[str, Any]] = {}  # mint -> what we know of a held coin, for when it rugs
         self.handled: set[str] = set()  # round trips already judged ("mint@opened")
+        # What lessons actually did, recorded when it happened, and the hour after: {"kind": "skip" / "buy", "rules":
+        # rule ids applied (a buy's halving rules; empty = full size), "mint", "symbol", "at", "price" (at the decision),
+        # "full_usd" / "actual_usd" (a buy), "ret_1h" (price an hour after the decision vs then; None until measured),
+        # "gone" (no price an hour later)}. The "since switched on" report and rule retirement read only these.
+        self.decisions: list[dict[str, Any]] = []
         self.last_learn: str | None = None
         self.last_post: str | None = None
         self._load()
@@ -496,6 +501,7 @@ class Lessons:
         self.deployer_coins = {k: list(v) for k, v in (d.get("deployer_coins") or {}).items()}
         self.watched = dict(d.get("watched") or {})
         self.handled = set(d.get("handled") or [])
+        self.decisions = [x for x in d.get("decisions") or [] if isinstance(x, dict)]
         self.last_learn, self.last_post = d.get("last_learn"), d.get("last_post")
 
     def save(self) -> None:
@@ -503,7 +509,7 @@ class Lessons:
             return
         d = {"bad_actors": [asdict(a) for a in self.actors.values()], "rules": [asdict(r) for r in self.rules],
              "deployer_coins": {k: v[-20:] for k, v in list(self.deployer_coins.items())[-5000:]},
-             "watched": self.watched, "handled": sorted(self.handled)[-5000:],
+             "watched": self.watched, "handled": sorted(self.handled)[-5000:], "decisions": self.decisions[-5000:],
              "last_learn": self.last_learn, "last_post": self.last_post}
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -531,10 +537,17 @@ class Lessons:
         ignored = {d.lower() for d in self.cfg.ignore_deployers}
         return deployer.lower() in ignored or len(self.deployer_coins.get(deployer, [])) >= SHARED_DEPLOYER_COINS
 
-    def bought(self, snap: TokenSnapshot) -> None:
-        """Remember who is behind a coin we just bought, in case it rugs."""
+    def bought(self, snap: TokenSnapshot, now: datetime | None = None, price: float | None = None,
+               rules: list[str] | tuple[str, ...] = (), full_usd: float | None = None,
+               actual_usd: float | None = None) -> None:
+        """A coin we just bought: who is behind it (in case it rugs), and the buy as it was filled: the halving rules
+        actually applied (none: full size), the size before and after them, and the fill price and time."""
         if not self.cfg.enabled:
             return
+        if now is not None:
+            self.decisions.append({"kind": "buy", "rules": list(rules), "mint": snap.mint, "symbol": snap.symbol,
+                                   "chain": snap.chain, "at": _iso(now), "price": price or snap.price_usd,
+                                   "full_usd": full_usd, "actual_usd": actual_usd, "ret_1h": None, "gone": False})
         try:
             who = self._deployer_of(snap)
         except Exception as exc:
@@ -608,9 +621,41 @@ class Lessons:
             if r.status != "active" or not r.matches(snap, lane, score, now):
                 continue
             if r.action == "skip":
+                self._record_skip(r, snap, now)
                 return f"skipped: learned rule {r.id}: {r.describe()} lost before ({r.stats_text()})", 1.0, "learned_rule"
             factor, halves = 0.5, halves + [r.id]
         return None, factor, ("learned_half " + ", ".join(halves)) if halves else ""
+
+    def _record_skip(self, rule: Rule, snap: TokenSnapshot, now: datetime) -> None:
+        """The moment a rule skipped a coin, and its price then. The same coin skipped by the same rule again on later
+        scans (within a day) is the same decision, not a new one."""
+        cut = now - timedelta(days=1)
+        for d in reversed(self.decisions):
+            at = _parse(d.get("at"))
+            if at is not None and at < cut:
+                break
+            if d.get("kind") == "skip" and d.get("mint") == snap.mint and rule.id in d.get("rules", []):
+                return
+        self.decisions.append({"kind": "skip", "rules": [rule.id], "mint": snap.mint, "symbol": snap.symbol,
+                               "chain": snap.chain, "at": _iso(now), "price": snap.price_usd, "ret_1h": None,
+                               "gone": False})
+        self.save()
+
+    def follow(self, now: datetime, fetch: Callable[[list[str]], dict[str, TokenSnapshot]], limit: int = 50) -> int:
+        """Price each recorded decision an hour after it was made: the return from the decision's own price."""
+        due = [d for d in self.decisions if d.get("ret_1h") is None and not d.get("gone")
+               and (_parse(d.get("at")) or now) + timedelta(hours=1) <= now][:limit]
+        if not due:
+            return 0
+        snaps = fetch(list(dict.fromkeys(d["mint"] for d in due)))
+        for d in due:
+            s, p0 = snaps.get(d["mint"]), float(d.get("price") or 0)
+            if s is not None and s.price_usd > 0 and p0 > 0:
+                d["ret_1h"] = round((s.price_usd / p0 - 1) * 100, 2)
+            else:
+                d["gone"] = True  # no price an hour later: pool gone or delisted (counted, never averaged)
+        self.save()
+        return len(due)
 
     # learning
     def tick(self, now: datetime) -> None:
@@ -679,16 +724,12 @@ class Lessons:
                         "skip" if c.action == "skip" else "half size", c.stats_text())
 
     def _retire_reason(self, rule: Rule) -> str | None:
-        """A skip rule whose skipped coins (followed in the scan log) did fine is retired."""
-        if rule.action != "skip" or self.scan_log is None:
+        """A skip rule whose skipped coins did fine in the hour after it skipped them is retired."""
+        if rule.action != "skip":
             return None
-        from .scanlog import load_rows
-
-        marker = f"learned rule {rule.id}:"
-        rets = [v for v in (_f(r.get("ret_1h")) for r in load_rows(self.scan_log)
-                            if marker in (r.get("outcome") or "")) if v is not None]
+        rets = [d["ret_1h"] for d in self._decided("skip", [rule]) if d.get("ret_1h") is not None]
         if len(rets) >= self.cfg.retire_min_skipped and _mean(rets) >= self.cfg.retire_avg_ret_1h:
-            return f"the {len(rets)} coins it skipped averaged {_mean(rets):+.1f}% in their first hour"
+            return f"the {len(rets)} coins it skipped averaged {_mean(rets):+.1f}% in the hour after it skipped them"
         return None
 
     # the report
@@ -706,13 +747,12 @@ class Lessons:
         out.append("")
         active = [r for r in self.rules if r.status == "active"]
         out.append(f"Learned rules: {len(active)} on" + ("" if self.cfg.auto_apply else " (auto_apply is off: shown only)"))
-        scans = self._scan_rows()
         for r in active:
             out.append(f"  ON  {'skip' if r.action == 'skip' else 'half size'}: {r.describe()} until "
                        f"{(r.expires_at or '')[:10]}; {r.stats_text()}")
-            out.append(f"      since switched on: {self._since_on(r, trips, scans)}")
+            out.append(f"      since switched on: {self._since_on(r, trips)}")
         if active:
-            out.append(f"  Since switched on, all together: {self._since_on_all(active, trips, scans)}")
+            out.append(f"  Since switched on, all together: {self._since_on_all(active, trips)}")
         for r in [r for r in self.rules if r.status == "retired"][-5:]:
             out.append(f"  OFF {r.describe()}: {r.retired_why}")
         waiting = [c for c in self.candidates if c.id not in {r.id for r in self.rules}]
@@ -725,72 +765,87 @@ class Lessons:
                    "does. Each rule expires unless it keeps holding up. Lessons only skip or shrink buys.")
         return out
 
-    # -- scoring rules on trades made after they switched on (frozen rules, new data) ---------------------------
-    def _scan_rows(self) -> list[dict]:
-        if self.scan_log is None:
-            return []
-        from .scanlog import load_rows
-
-        return load_rows(self.scan_log)
-
-    @staticmethod
-    def _after(rows: list[dict], since: datetime) -> list[dict]:
+    # -- scoring frozen rules on what they actually did after they switched on -------------------------------------
+    def _decided(self, kind: str, rules: list[Rule]) -> list[dict[str, Any]]:
+        """Recorded decisions of this kind that applied any of these rules, after that rule switched on."""
+        since = {r.id: _parse(r.activated_at) for r in rules}
         out = []
-        for row in rows:
-            t = _parse(row.get("time"))
-            if t is not None and t.tzinfo is None:
-                t = t.replace(tzinfo=timezone.utc)
-            if t is not None and t >= since:
-                out.append(row)
+        for d in self.decisions:
+            at = _parse(d.get("at"))
+            if d.get("kind") != kind or at is None:
+                continue
+            if any(rid in since and since[rid] is not None and at >= since[rid] for rid in d.get("rules", [])):
+                out.append(d)
         return out
 
-    def _since_on(self, rule: Rule, trips: list[RoundTrip], scans: list[dict]) -> str:
-        """A frozen rule scored on what happened after it switched on, which no learning used."""
+    @staticmethod
+    def _trip_for(d: dict[str, Any], trips: list[RoundTrip]) -> RoundTrip | None:
+        at = _parse(d.get("at"))
+        for t in trips:
+            if t.mint == d.get("mint") and at is not None and abs((t.opened - at).total_seconds()) < 120:
+                return t
+        return None
+
+    def _halving(self, decisions: list[dict[str, Any]], trips: list[RoundTrip]) -> tuple[int, float, list[float]]:
+        """(closed trades, dollars halving saved (negative: cost), their % results) from recorded halved buys: the
+        full-size result is the actual one scaled by full_usd / actual_usd."""
+        n, saved, pcts = 0, 0.0, []
+        for d in decisions:
+            t = self._trip_for(d, trips)
+            full, actual = _f(d.get("full_usd")), _f(d.get("actual_usd"))
+            if t is None or t.closed is None or not full or not actual or full <= actual:
+                continue
+            n, pcts = n + 1, pcts + [t.pct]
+            saved += t.pnl * (1 - full / actual)  # a $20 loss at half size: full size would have lost $40, saved $20
+        return n, saved, pcts
+
+    def _bought_since(self, since: datetime) -> list[float]:
+        return [d["ret_1h"] for d in self.decisions if d.get("kind") == "buy" and d.get("ret_1h") is not None
+                and (_parse(d.get("at")) or since) >= since]
+
+    def _since_on(self, rule: Rule, trips: list[RoundTrip]) -> str:
+        """A frozen rule scored on what it actually did after it switched on, which no learning used."""
         since = _parse(rule.activated_at)
         if since is None:
             return "not measured"
         if rule.action == "half":
-            hit = [t for t in trips if t.closed is not None and t.opened >= since and t.entry
-                   and rule.matches_row(t.entry, t.entry.get("lane") or "")]
-            if not hit:
-                return "no matching trades yet"
-            effect = -sum(t.pnl for t in hit)  # bought at half size: the full-size result would have been twice this
-            return (f"{len(hit)} trades bought at half size averaged {_mean([t.pct for t in hit]):+.1f}%; halving "
-                    f"{'saved' if effect >= 0 else 'cost'} ${abs(effect):,.2f}" + (" (too few to say much)" if len(hit) < 5 else ""))
-        marker = f"learned rule {rule.id}:"
-        rows = self._after(scans, since)
-        skipped = [v for v in (_f(r.get("ret_1h")) for r in rows if marker in (r.get("outcome") or "")) if v is not None]
-        bought = [v for v in (_f(r.get("ret_1h")) for r in rows if r.get("bought") == "1") if v is not None]
-        if not skipped:
-            return "no skipped coin measured yet (each needs an hour in the scan log)"
-        return (f"{len(skipped)} skipped coins averaged {_mean(skipped):+.1f}% in their first hour vs "
-                f"{_mean(bought):+.1f}% for the {len(bought)} coins bought meanwhile"
-                + (" (too few to say much)" if len(skipped) < 10 else ""))
+            n, saved, pcts = self._halving(self._decided("buy", [rule]), trips)
+            if not n:
+                return "no halved trade closed yet"
+            return (f"{n} trades bought at half size averaged {_mean(pcts):+.1f}%; halving "
+                    f"{'saved' if saved >= 0 else 'cost'} ${abs(saved):,.2f}" + (" (too few to say much)" if n < 5 else ""))
+        skips = self._decided("skip", [rule])
+        rets = [d["ret_1h"] for d in skips if d.get("ret_1h") is not None]
+        gone = sum(1 for d in skips if d.get("gone"))
+        if not rets:
+            return ("no skipped coin measured yet (each is priced an hour after the skip)"
+                    + (f"; {gone} had no price an hour later" if gone else ""))
+        bought = self._bought_since(since)
+        return (f"{len(rets)} skipped coins averaged {_mean(rets):+.1f}% in the hour after the skip vs "
+                f"{_mean(bought):+.1f}% for the {len(bought)} coins bought meanwhile (an hour after each buy)"
+                + (f"; {gone} had no price an hour later" if gone else "")
+                + (" (too few to say much)" if len(rets) < 10 else ""))
 
-    def _since_on_all(self, rules: list[Rule], trips: list[RoundTrip], scans: list[dict]) -> str:
-        """The active rules' combined effect since the first of them switched on, each trade or coin counted once."""
+    def _since_on_all(self, rules: list[Rule], trips: list[RoundTrip]) -> str:
+        """The active rules' combined effect, from what they actually did, each trade or coin counted once."""
         starts = [t for t in (_parse(r.activated_at) for r in rules) if t is not None]
         if not starts:
             return "not measured"
-        since = min(starts)
-        halves = [r for r in rules if r.action == "half"]
-        skips = [r for r in rules if r.action == "skip"]
         parts = []
+        halves = [r for r in rules if r.action == "half"]
         if halves:
-            hit = [t for t in trips if t.closed is not None and t.opened >= since and t.entry and any(
-                (_parse(r.activated_at) or since) <= t.opened and r.matches_row(t.entry, t.entry.get("lane") or "")
-                for r in halves)]
-            effect = -sum(t.pnl for t in hit)
-            parts.append(f"half-size rules: {len(hit)} trades, halving {'saved' if effect >= 0 else 'cost'} "
-                         f"${abs(effect):,.2f}")
+            n, saved, _ = self._halving(self._decided("buy", halves), trips)  # one record per buy: counted once
+            parts.append(f"half-size rules: {n} closed trades, halving {'saved' if saved >= 0 else 'cost'} ${abs(saved):,.2f}"
+                         if n else "half-size rules: no halved trade closed yet")
+        skips = [r for r in rules if r.action == "skip"]
         if skips:
-            markers = [f"learned rule {r.id}:" for r in skips]
-            rows = self._after(scans, since)
-            skipped = [v for v in (_f(r.get("ret_1h")) for r in rows
-                                   if any(m in (r.get("outcome") or "") for m in markers)) if v is not None]
-            bought = [v for v in (_f(r.get("ret_1h")) for r in rows if r.get("bought") == "1") if v is not None]
-            parts.append(f"skip rules: {len(skipped)} coins skipped, {_mean(skipped):+.1f}% first hour vs "
-                         f"{_mean(bought):+.1f}% for coins bought" if skipped else "skip rules: nothing measured yet")
+            seen: dict[str, float] = {}
+            for d in self._decided("skip", skips):
+                if d.get("ret_1h") is not None:
+                    seen.setdefault(d["mint"], d["ret_1h"])  # a coin two rules skipped counts once
+            bought = self._bought_since(min(starts))
+            parts.append(f"skip rules: {len(seen)} coins skipped, {_mean(list(seen.values())):+.1f}% the hour after vs "
+                         f"{_mean(bought):+.1f}% for coins bought" if seen else "skip rules: nothing measured yet")
         return "; ".join(parts)
 
     def _weekly(self, now: datetime) -> None:

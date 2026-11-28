@@ -207,18 +207,15 @@ def test_a_half_size_rule_never_blocks_and_never_grows_a_buy(tmp_path):
 
 def test_a_skip_rule_is_retired_when_the_coins_it_skipped_did_fine(tmp_path):
     ls = lessons(tmp_path)
-    rule = Rule("chg_m5", ">=", 40, action="skip", status="active", expires_at=(NOW + timedelta(days=9)).isoformat())
+    rule = Rule("chg_m5", ">=", 40, action="skip", status="active", activated_at=NOW.isoformat(),
+                expires_at=(NOW + timedelta(days=9)).isoformat())
     ls.rules = [rule]
-    with (tmp_path / "scans.csv").open("w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=SCAN_COLS, extrasaction="ignore")
-        w.writeheader()
-        for i in range(12):
-            w.writerow({"time": NOW.isoformat(), "mint": f"X{i}", "symbol": "X", "outcome":
-                        f"skipped: learned rule {rule.id}: 5m price change % at least 40 lost before", "ret_1h": 30,
-                        "obs": 4})
+    for i in range(12):  # skipped at $1.00, each worth $1.30 an hour later
+        ls.judge(make_snap(mint=f"X{i}", price_usd=1.0, price_change_m5=60.0), "momentum", 0.7, NOW + timedelta(minutes=i))
+    ls.follow(NOW + timedelta(hours=2), lambda mints: {m: make_snap(mint=m, price_usd=1.3) for m in mints})
     write_files(tmp_path, [])
-    ls.relearn(NOW)
-    assert rule.status == "retired" and "averaged +30.0%" in rule.retired_why
+    ls.relearn(NOW + timedelta(hours=2))
+    assert rule.status == "retired" and "averaged +30.0% in the hour after it skipped them" in rule.retired_why
 
 
 def test_weekly_post_goes_out_once_at_its_hour(tmp_path):
@@ -413,9 +410,14 @@ def test_a_renewed_rule_keeps_its_action(tmp_path):
     assert renewed.status == "active" and renewed.action == "half"
 
 
-def test_frozen_rules_are_scored_on_trades_made_after_they_switched_on(tmp_path):
+def _halved(ls, mint, hours, full=40.0, actual=20.0, rules=("*:chg_m5>=40",)):
+    ls.bought(make_snap(mint=mint, price_usd=1.0), NOW + timedelta(hours=hours), 1.0, rules=list(rules),
+              full_usd=full, actual_usd=actual)
+
+
+def test_frozen_rules_are_scored_on_what_they_actually_did(tmp_path):
     on = NOW + timedelta(hours=10)
-    write_files(tmp_path, [  # before the rule: never counted; after: two matches lost, one other trade won
+    write_files(tmp_path, [  # every trade here was bought at $20
         ("OLD", "OLD", -50, "stop loss", {"lane": "momentum", "chg_m5": "60"}, 0),
         ("A", "A", -40, "stop loss", {"lane": "momentum", "chg_m5": "55"}, 12),
         ("B", "B", -20, "stop loss", {"lane": "momentum", "chg_m5": "70"}, 13),
@@ -424,17 +426,73 @@ def test_frozen_rules_are_scored_on_trades_made_after_they_switched_on(tmp_path)
                 expires_at=(on + timedelta(days=14)).isoformat())
     skip = Rule("buy_sell_h1", "<=", 1.1, "*", "skip", status="active", activated_at=on.isoformat(),
                 expires_at=(on + timedelta(days=14)).isoformat())
-    with (tmp_path / "scans.csv").open("w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=SCAN_COLS, extrasaction="ignore")
-        w.writeheader()
-        for i, (outcome, ret) in enumerate([(f"skipped: learned rule {skip.id}: x", -30), (f"skipped: learned rule {skip.id}: x", -10),
-                                            ("bought", 12), (f"skipped: learned rule {skip.id}: x", 99)]):
-            t = (on - timedelta(hours=5)) if ret == 99 else (on + timedelta(hours=1 + i))  # the 99 came before
-            w.writerow({"time": t.isoformat(), "mint": f"X{i}", "outcome": outcome, "bought": int(outcome == "bought"),
-                        "ret_1h": ret})
     ls = lessons(tmp_path)
     ls.rules = [half, skip]
+    _halved(ls, "A", 12)  # A and B were halved ($40 -> $20); OLD was bought before the rule, C at full size
+    _halved(ls, "B", 13)
+    ls.bought(make_snap(mint="C", price_usd=1.0), NOW + timedelta(hours=14), 1.0, actual_usd=20.0)
+    for i, mint in enumerate(("S1", "S2")):  # skipped at $1.00
+        ls.judge(make_snap(mint=mint, price_usd=1.0, buys_h1=400, sells_h1=500, price_change_m5=1.0), "momentum", 0.7,
+                 on + timedelta(hours=1 + i))
+    prices = {"S1": 0.7, "S2": 0.9, "C": 1.12}
+    ls.follow(NOW + timedelta(days=1), lambda ms: {m: make_snap(mint=m, price_usd=prices[m]) for m in ms if m in prices})
     text = "\n".join(ls.report(NOW + timedelta(days=1)))
+    # A lost $8 and B $4 at half size: full size would have lost $16 and $8, so halving saved $12
     assert "since switched on: 2 trades bought at half size averaged -30.0%; halving saved $12.00 (too few" in text
-    assert "since switched on: 2 skipped coins averaged -20.0% in their first hour vs +12.0% for the 1 coins bought" in text
-    assert "all together: half-size rules: 2 trades, halving saved $12.00; skip rules: 2 coins skipped" in text
+    assert ("since switched on: 2 skipped coins averaged -20.0% in the hour after the skip vs +12.0% for the 1 coins "
+            "bought meanwhile") in text
+    assert "all together: half-size rules: 2 closed trades, halving saved $12.00; skip rules: 2 coins skipped" in text
+
+
+def test_a_full_size_trade_is_never_credited_to_a_halving_rule(tmp_path):
+    """auto_apply switched off while a rule is on: matching trades are bought at full size, so no halving happened
+    and none can be credited, however much they lost."""
+    on = NOW
+    write_files(tmp_path, [("A", "A", -100, "stop loss", {"lane": "momentum", "chg_m5": "55"}, 1)])
+    ls = lessons(tmp_path, auto_apply=False)
+    ls.rules = [Rule("chg_m5", ">=", 40, "*", "half", status="active", activated_at=on.isoformat(),
+                     expires_at=(on + timedelta(days=14)).isoformat())]
+    why, factor, _ = ls.judge(make_snap(mint="A", price_change_m5=55.0), "momentum", 0.7, on)
+    assert why is None and factor == 1.0
+    ls.bought(make_snap(mint="A"), NOW + timedelta(hours=1), 1.0, actual_usd=20.0)  # what the agent records: no rules
+    text = "\n".join(ls.report(NOW + timedelta(days=1)))
+    assert "no halved trade closed yet" in text and "halving saved" not in text
+
+
+def test_a_skip_is_measured_from_its_own_moment_and_counted_once(tmp_path):
+    ls = lessons(tmp_path)
+    rule = Rule("chg_m5", ">=", 40, "*", "skip", status="active", activated_at=(NOW + timedelta(minutes=30)).isoformat())
+    ls.rules = [rule]
+    ten_fifty = NOW + timedelta(minutes=50)
+    for minutes, price in ((50, 2.0), (55, 2.2), (70, 2.5)):  # skipped at 10:50 at $2.00, then seen again
+        ls.judge(make_snap(mint="X", price_usd=price, price_change_m5=60.0), "momentum", 0.7, NOW + timedelta(minutes=minutes))
+    skips = [d for d in ls.decisions if d["kind"] == "skip"]
+    assert len(skips) == 1 and skips[0]["at"] == ten_fifty.isoformat() and skips[0]["price"] == 2.0
+    assert ls.follow(NOW + timedelta(minutes=100), lambda ms: {}) == 0  # not an hour after the skip yet
+    ls.follow(NOW + timedelta(minutes=111), lambda ms: {m: make_snap(mint=m, price_usd=1.0) for m in ms})
+    assert skips[0]["ret_1h"] == -50.0  # $2.00 at the skip -> $1.00 an hour later, nothing from before 10:50
+    ls2 = lessons(tmp_path)
+    ls2.rules = [rule]
+    ls2.judge(make_snap(mint="Y", price_change_m5=60.0), "momentum", 0.7, NOW + timedelta(hours=3))
+    ls2.follow(NOW + timedelta(hours=5), lambda ms: {})  # no price an hour later: gone, counted but never averaged
+    y = next(d for d in ls2.decisions if d["mint"] == "Y")
+    assert y["gone"] and y["ret_1h"] is None
+
+
+def test_the_agent_records_what_it_actually_applied_at_the_fill(tmp_path):
+    cfg = Config()
+    cfg.agent.trades_csv = str(tmp_path / "trades.csv")
+    market = FakeMarket([make_snap(mint="HOT", price_change_m5=60.0), make_snap(mint="CALM", price_change_m5=2.0),
+                         make_snap(mint="SKIPME", volume_h1=99_000, price_change_m5=2.0)])
+    agent, _ = make_agent(market, FakeSafety(), cfg=cfg, tmp_path=tmp_path)
+    ls = lessons(tmp_path)
+    ls.rules = [Rule("chg_m5", ">=", 40, action="half", status="active", activated_at=NOW.isoformat()),
+                Rule("volume_h1", ">=", 95_000, action="skip", status="active", activated_at=NOW.isoformat())]
+    agent.lessons = ls
+    agent.scan_and_enter(NOW)
+    buys = {d["mint"]: d for d in ls.decisions if d["kind"] == "buy"}
+    hot_fill = next(t for t in agent.pf.trades if t.mint == "HOT" and t.side == "buy")
+    assert buys["HOT"]["rules"] == ["*:chg_m5>=40"] and buys["HOT"]["actual_usd"] == hot_fill.usd_value
+    assert abs(buys["HOT"]["full_usd"] - 2 * hot_fill.usd_value) < 0.02
+    assert buys["CALM"]["rules"] == [] and buys["CALM"]["full_usd"] is None
+    assert [d["mint"] for d in ls.decisions if d["kind"] == "skip"] == ["SKIPME"]

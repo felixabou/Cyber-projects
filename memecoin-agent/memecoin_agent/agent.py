@@ -155,6 +155,7 @@ class Agent:
             if self.lessons is not None:
                 try:
                     self.lessons.tick(now)
+                    self.lessons.follow(now, self._fetch)  # price each skip and buy an hour after it was decided
                 except Exception as exc:
                     log.warning("Lessons failed: %s", exc)
             scan_every = 1 if self.cfg.sniper.enabled else self.cfg.agent.scan_every_ticks
@@ -867,8 +868,10 @@ class Agent:
                 size = round(min(max(size * factor, self.cfg.risk.min_position_usd), cap,
                                  self.executor.available_usd(self.pf)), 2)
                 sizing = f"size x{factor:.2f}" + (f" ({record.text()})" if record is not None else " (score)")
+            full_size, halved_by = size, []
             if lesson < 1.0:  # a learned rule shrinks it after every other factor, with no minimum-size bump back up
                 size = round(size * lesson, 2)
+                halved_by = [x.strip() for x in lesson_note.removeprefix("learned_half").split(",") if x.strip()]
                 half = lesson_note.replace("learned_half", "learned rule: half size")
                 sizing = f"{sizing} | {half}" if sizing else half
             if self.route_check is not None and snap.chain == "solana" and ev.lane != "sniper" \
@@ -912,7 +915,10 @@ class Agent:
             outcomes[snap.mint] = "bought"
             if self.lessons is not None:
                 try:
-                    self.lessons.bought(snap)
+                    # what was actually applied at the fill: the halving rules and the sizes before and after them
+                    self.lessons.bought(snap, now, fill.price_usd, rules=halved_by,
+                                        full_usd=round(fill.usd_value * full_size / size, 2) if halved_by and size else None,
+                                        actual_usd=fill.usd_value)
                 except Exception as exc:
                     log.warning("Lessons failed for %s: %s", snap.symbol, exc)
             if self.telemetry is not None:
