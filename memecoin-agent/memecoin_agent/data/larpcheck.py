@@ -251,9 +251,13 @@ class LarpCheckGate:
         return kind == "meme" and self.cfg.memes != "full"
 
     def checks_left_today(self) -> int:
+        if not self.cfg.spend_credits:
+            return 0
         return max(0, self.cfg.max_checks_per_day - self.checks_started.get(self.today(), 0))
 
     def reports_left_today(self) -> int:
+        if not self.cfg.spend_credits:
+            return 0
         return max(0, self.cfg.max_report_opens_per_day - self.reports_opened.get(self.today(), 0))
 
     # -- held coins -----------------------------------------------------------------
@@ -456,6 +460,8 @@ class LarpCheckGate:
 
     def _unchecked(self, mint: str) -> SafetyReport:
         mode = self.cfg.on_unchecked
+        if mode == "check" and not self.cfg.spend_credits:
+            mode = "allow"  # starting a check costs a credit: the policy decides instead
         if mode == "check":
             if self.checks_left_today() > 0:
                 try:

@@ -175,12 +175,13 @@ larpcheck:
   # or this file. Looking up verdicts is free. A bad verdict (below) blocks a coin under both policies.
   enabled: true
   api_key_file: ~/.config/larpcheck/api_key
+  spend_credits: false            # false: never start a check or open a report (both cost credits); free lookups only
   reject_verdicts: [LARP, LIKELY LARP, SCAM]
   reject_coin_stamps: [RIGGED]    # stamps: OK / NEUTRAL / SKETCHY / RIGGED
   min_coin_score: null
   paper_policy: fallback          # LarpCheck has no verdict (down, no key, no credits, unchecked, check unfinished): strict = no buy; fallback = the other checks decide
-  live_policy: strict             # the same for live trading; keep strict
-  on_unchecked: check             # check (spends a daily credit; buys once it passes, or per the policy if it can't) | reject | allow (start nothing; the policy decides)
+  live_policy: fallback           # the same for live trading; strict only with spend_credits: true (few coins have a verdict otherwise)
+  on_unchecked: check             # with spend_credits: true: check (spends a daily credit) | reject | allow (start nothing; the policy decides)
   max_checks_per_day: 4           # free plan: 5 credits a day
   pending_max_minutes: 5          # a buy waits this long for a running check; then the policy decides
   # Held coins: re-read the verdict every few minutes (free). When LarpCheck flags one, read its

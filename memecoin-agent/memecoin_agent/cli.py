@@ -150,9 +150,16 @@ def build_safety(cfg: Config, with_larpcheck: bool = True, gmgn=None, memeos=Non
                       "the agent will open no positions; exits still run", mode)
         return CompositeSafety(MissingLarpCheck(policy), *checks)
     gate = LarpCheckGate(cfg.larpcheck, LarpCheckClient(key, cfg.larpcheck.url), policy=policy)
-    log.info("LarpCheck gate on (%s, %s policy: %s): rejects %s and coin stamps %s; unchecked coins: %s", mode, policy,
+    spend = cfg.larpcheck.spend_credits
+    log.info("LarpCheck gate on (%s, %s policy: %s): rejects %s and coin stamps %s; %s", mode, policy,
              "no verdict, no buy" if policy != FALLBACK else "no verdict, the other checks decide",
-             "/".join(cfg.larpcheck.reject_verdicts), "/".join(cfg.larpcheck.reject_coin_stamps), cfg.larpcheck.on_unchecked)
+             "/".join(cfg.larpcheck.reject_verdicts), "/".join(cfg.larpcheck.reject_coin_stamps),
+             f"unchecked coins: {cfg.larpcheck.on_unchecked}" if spend else
+             "free lookups only (spend_credits off: no checks started, no reports opened)")
+    if not spend and policy != FALLBACK:
+        log.warning("LarpCheck: %s policy is strict but spend_credits is off, so only coins someone else already "
+                    "checked can be bought; set larpcheck.%s_policy: fallback to let the other checks decide",
+                    mode, "live" if mode == "live" else "paper")
     return CompositeSafety(gate, *checks)
 
 

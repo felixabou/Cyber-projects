@@ -238,6 +238,10 @@ class LarpCheckConfig:
     url: str = "https://larpcheck.app/mcp"
     # The LARPCHECK_API_KEY environment variable wins over this file.
     api_key_file: str | None = "~/.config/larpcheck/api_key"
+    # LarpCheck charges credits to start a check and to open someone else's full report. Off: neither ever happens,
+    # whatever on_unchecked, max_checks_per_day and max_report_opens_per_day say; only the free lookups run (a bad
+    # verdict someone else got still blocks a buy and sells a held coin; Discord calls still show it).
+    spend_credits: bool = False
     reject_verdicts: list[str] = field(default_factory=lambda: ["LARP", "LIKELY LARP", "SCAM"])
     # Coin stamps are OK / NEUTRAL / SKETCHY / RIGGED (how fair the coin is for a buyer).
     reject_coin_stamps: list[str] = field(default_factory=lambda: ["RIGGED"])
@@ -248,7 +252,7 @@ class LarpCheckConfig:
     #   fallback: the other safety checks (MEME OS, RugCheck, Jupiter, GMGN, the honeypot test) decide
     # A bad verdict (reject_verdicts / reject_coin_stamps) blocks the coin under both.
     paper_policy: str = "fallback"
-    live_policy: str = "strict"
+    live_policy: str = "fallback"  # strict only makes sense with spend_credits on: few coins have a verdict otherwise
     # A coin nobody has checked yet: "check" (start one, spending a daily credit; buy only once it passes or,
     # under fallback, once the check is unavailable), "reject" (never buy it), or "allow" (start nothing; the
     # policy above decides).

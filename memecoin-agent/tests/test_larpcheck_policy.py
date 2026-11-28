@@ -158,15 +158,16 @@ def test_pending_holds_under_both_and_the_timeout_follows_the_policy():
 
 # -- the policy in force, and old config files ------------------------------------------------------------------
 
-def test_defaults_paper_fallback_live_strict():
+def test_defaults_spend_no_credits_and_fall_back_in_paper_and_live():
     cfg = LarpCheckConfig()
-    assert (cfg.paper_policy, cfg.live_policy) == (FALLBACK, STRICT)
-    assert policy_for(cfg, "paper") == FALLBACK and policy_for(cfg, "live") == STRICT
+    assert not cfg.spend_credits and (cfg.paper_policy, cfg.live_policy) == (FALLBACK, FALLBACK)
+    assert policy_for(cfg, "paper") == FALLBACK and policy_for(cfg, "live") == FALLBACK
+    assert policy_for(LarpCheckConfig(live_policy=STRICT), "live") == STRICT
     with pytest.raises(ValueError, match="paper_policy"):
         Config(larpcheck=LarpCheckConfig(paper_policy="loose")).validate()
 
 
-def test_live_mode_wiring_is_strict_by_default(monkeypatch, tmp_path):
+def test_live_mode_wiring_follows_live_policy(monkeypatch, tmp_path):
     from memecoin_agent import cli
     from memecoin_agent.data.larpcheck import LarpCheckGate
 
@@ -174,9 +175,10 @@ def test_live_mode_wiring_is_strict_by_default(monkeypatch, tmp_path):
     cfg.filters.require_rugcheck = False
     cfg.jupiter.enabled = False
     cfg.larpcheck.api_key_file = str(tmp_path / "none")
+    cfg.larpcheck.live_policy = STRICT
     monkeypatch.delenv("LARPCHECK_API_KEY", raising=False)
     cfg.execution.mode = "live"
-    assert not cli.build_safety(cfg).check("ANY").ok  # live, no key: refused
+    assert not cli.build_safety(cfg).check("ANY").ok  # live, strict, no key: refused
     cfg.execution.mode = "paper"
     assert cli.build_safety(cfg).check("ANY").ok  # paper, no key: the other checks decide
     monkeypatch.setenv("LARPCHECK_API_KEY", "lc_test")
@@ -190,7 +192,7 @@ def test_old_settings_still_load_and_only_tighten(tmp_path, caplog):
     path = tmp_path / "config.yaml"
     path.write_text("larpcheck:\n  require_verdict: true\n  fail_closed: false\n  on_no_credits: allow\n", encoding="utf-8")
     cfg = load_config(path)
-    assert cfg.larpcheck.paper_policy == FALLBACK and cfg.larpcheck.live_policy == STRICT
+    assert cfg.larpcheck.paper_policy == FALLBACK and cfg.larpcheck.live_policy == FALLBACK
     assert "replaced by paper_policy / live_policy" in caplog.text
     path.write_text("larpcheck:\n  on_unavailable: reject\n", encoding="utf-8")
     assert load_config(path).larpcheck.paper_policy == STRICT
@@ -208,3 +210,37 @@ def test_counters_count_decisions_not_cache_hits():
 def test_composite_reports_the_larpcheck_category():
     gate = make_gate(FakeLarpCheck({}), policy=STRICT, on_unchecked="allow")
     assert CompositeSafety(gate).check("NEW1").category == NO_VERDICT
+
+
+# -- spend_credits: false (the default) ----------------------------------------------------------------------------
+
+def test_no_credits_are_ever_spent_by_default_but_free_verdicts_still_count():
+    from .test_larpcheck import FakeWithReports, coin, held, review_gate
+
+    fake = FakeWithReports({"BAD": coin("BAD", "LARP", "RIGGED"), "H2": coin("H2", "LIKELY LARP", "OK", "chkLOCKED2")},
+                           open_reports=())
+    gate = review_gate(fake, spend_credits=False, on_unchecked="check", max_checks_per_day=4,
+                       max_report_opens_per_day=1)
+    gate.kinds.update({"TECH": "tech", "BAD": "tech"})
+    unchecked = gate.check("TECH")
+    assert unchecked.ok and unchecked.category == "larpcheck_no_verdict"  # nobody checked it: the other checks decide
+    assert not gate.check("BAD").ok  # a bad verdict someone else got still blocks the buy
+    assert gate.checks_left_today() == 0 and gate.reports_left_today() == 0
+    assert gate.review_position(held("H1")) is None  # held and unchecked: still no check started
+    exit_ = gate.review_position(held("H2"))  # held and flagged: sold on the free summary
+    assert exit_ is not None and exit_.larp["reasoning"]["source"] == "summary"
+    assert fake.started == [] and not {"start_check", "open_report"} & {c[0] for c in fake.calls}
+
+
+def test_strict_without_credits_warns_that_few_coins_can_be_bought(monkeypatch, caplog):
+    from memecoin_agent import cli
+
+    cfg = Config()
+    cfg.filters.require_rugcheck = False
+    cfg.jupiter.enabled = False
+    cfg.larpcheck.live_policy = STRICT
+    cfg.execution.mode = "live"
+    monkeypatch.setenv("LARPCHECK_API_KEY", "lc_test")
+    cli.build_safety(cfg)
+    assert "spend_credits is off, so only coins someone else already checked can be bought" in caplog.text
+    assert "free lookups only" in caplog.text
