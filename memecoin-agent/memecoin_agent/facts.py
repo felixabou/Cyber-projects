@@ -8,7 +8,9 @@ Each source is optional and read once per call (calls are rare, so the extra req
 - RugCheck summary (Solana, free): the share of the pool that is locked or burned;
 - GeckoTerminal 5-minute candles (free): the last 15 minutes' move, and volume against the 15 minutes before;
 - data.kols.KolTracker: which known traders bought and how many already sold;
-- LarpCheck: only a check that already exists (lookups spend no credits).
+- LarpCheck: only a check that already exists (lookups spend no credits);
+- HEY Research Lab (Robinhood Chain, free, no key): whether the project behind the token is shipping, its counted
+  ships in the last 30 days, and whether the project itself names this contract. Report only: never a buy check.
 
 A source that fails or isn't configured leaves its fields empty; the call goes out regardless.
 """
@@ -30,6 +32,8 @@ GMGN_CHAIN = {"solana": "sol", "ethereum": "eth", "bsc": "bsc", "base": "base", 
               "robinhood": "robinhood", "monad": "monad", "tron": "tron", "hyperevm": "hyperevm"}
 GECKO_NETWORK = {"solana": "solana", "ethereum": "eth", "bsc": "bsc", "base": "base", "arbitrum": "arbitrum",
                  "polygon": "polygon_pos", "avalanche": "avax", "tron": "tron"}
+HEY_SCAN = "https://heyresearch.xyz/api/v1/scan"
+HEY_CHAIN_ID = 4663  # Robinhood Chain
 BUBBLEMAPS_CHAIN = {"solana": "sol", "ethereum": "eth", "bsc": "bsc", "base": "base", "arbitrum": "arbi",
                     "polygon": "poly", "avalanche": "avax", "tron": "tron", "sonic": "sonic", "fantom": "ftm",
                     "cronos": "cro", "linea": "linea", "apechain": "apechain"}
@@ -74,20 +78,22 @@ class TokenFacts:
     larp: dict[str, Any] | None = None  # verdict, score, coin_stamp, summary, url
     xray: Any = None  # data.memeos.Xray
     bundle: Any = None  # data.memeos.Bundle
+    hey: dict[str, Any] | None = None  # HEY Research Lab scan card (Robinhood Chain)
     sources: list[str] = field(default_factory=list)
 
 
 class FactGatherer:
     def __init__(self, gmgn: Any = None, kols: Any = None, larpcheck: Any = None, http: httpx.Client | None = None,
-                 sleep: Callable[[float], None] = time.sleep, memeos: Any = None) -> None:
+                 sleep: Callable[[float], None] = time.sleep, memeos: Any = None, hey: bool = True) -> None:
         self.gmgn, self.kols, self.larpcheck, self.sleep, self.memeos = gmgn, kols, larpcheck, sleep, memeos
+        self.hey = hey
         self.http = http or httpx.Client(timeout=10.0, headers={"Accept": "application/json"})
 
     def gather(self, snap: TokenSnapshot) -> TokenFacts:
         f = TokenFacts()
         for name, step in (("GMGN", self._gmgn), ("Jupiter", self._jupiter), ("RugCheck", self._rugcheck),
                            ("GeckoTerminal", self._momentum), ("KOL feed", self._kols), ("LarpCheck", self._larp),
-                           ("MEME OS", self._memeos)):
+                           ("MEME OS", self._memeos), ("HEY Research", self._hey)):
             try:
                 if step(snap, f):
                     f.sources.append(name)
@@ -179,13 +185,38 @@ class FactGatherer:
         f.larp = {**v.as_dict(), "url": v.url or f"https://larpcheck.app/{s.mint}"}
         return True
 
-
     def _memeos(self, s: TokenSnapshot, f: TokenFacts) -> bool:
         if self.memeos is None:
             return False
         f.xray = self.memeos.reports.get(s.mint) or self.memeos.xray(s.mint)  # usually read before the buy already
         f.bundle = self.memeos.bundle(s.mint)
         return f.xray is not None or f.bundle is not None
+
+    def _hey(self, s: TokenSnapshot, f: TokenFacts) -> bool:
+        """HEY Research Lab's scan card: is anyone building the project behind this token? Robinhood Chain only."""
+        if not self.hey or s.chain != "robinhood":
+            return False
+        resp = self.http.get(HEY_SCAN, params={"chain": HEY_CHAIN_ID, "token": s.mint})
+        if resp.status_code in (400, 404):  # not a token HEY knows
+            return False
+        resp.raise_for_status()
+        d = resp.json()
+        if not isinstance(d, dict) or not d.get("found"):
+            return False
+        act = d.get("activity") if isinstance(d.get("activity"), dict) else {}
+        f.hey = {
+            "status": str(d.get("status_label") or d.get("status") or "unknown"),
+            "measured": bool(d.get("activity_measured")),
+            "verified_builder": bool(d.get("verified_builder")),
+            "token_verified": str(d.get("token_verification") or "").upper() == "VERIFIED",
+            "ships_30d": _f(act.get("ships_30d")),
+            "meaningful_30d": _f(act.get("meaningful_ships_30d")),
+            "commits_30d": _f(act.get("commits_30d")),
+            "last_ship": act.get("last_ship"),
+            "url": str(d.get("project_url") or f"https://heyresearch.xyz/project/{(d.get('project') or {}).get('slug', '')}"),
+        }
+        return True
+
 
 
 def judge(s: TokenSnapshot, f: TokenFacts, age_min: float | None, unchecked: bool = False) -> tuple[list[str], list[str]]:

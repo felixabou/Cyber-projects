@@ -713,6 +713,10 @@ Each call also carries, where the data exists:
 - known traders (KOLs): how many bought, who and when, and how many already sold (GMGN's KOL feed);
 - LarpCheck's verdict with a link, only when someone already checked the coin (lookups spend no credits);
 - a Bubblemaps link (Solana, Ethereum, BSC, Base, Arbitrum, Polygon, Avalanche, Tron and a few more);
+- Robinhood Chain coins: a **Building (HEY Research)** line from [HEY Research Lab](https://heyresearch.xyz) (free, no
+  key): whether the project is shipping, its counted ships and commits in the last 30 days, its last ship, whether the
+  builder is verified and whether the project itself names this token's contract. It is shown, never used to buy or
+  skip a coin. Turn it off with `caller.hey_research: false`;
 - a short Best / Worst list.
 
 The KOL counts are also written to the scan log (`kol_bought`, `kol_sold`), and `memecoin-agent scans` compares coins

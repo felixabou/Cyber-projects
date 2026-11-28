@@ -406,6 +406,7 @@ caller:
   follow_up_minutes: [15, 60, 240]
   recap_hour_utc: 0             # daily recap of the last 24h of calls (null = off)
   describe: true                # description from GMGN token info, else the project's DexScreener profile
+  hey_research: true            # Robinhood Chain calls: HEY Research Lab building activity (free, no key, report only)
   state_file: state/calls.json
 
 # Chains no honeypot or tax checker covers. Coins there are called with an UNCHECKED warning and paper-bought at

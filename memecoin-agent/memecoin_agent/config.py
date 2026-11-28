@@ -680,6 +680,7 @@ class CallerConfig:
     follow_up_minutes: list[float] = field(default_factory=lambda: [15, 60, 240])
     recap_hour_utc: int | None = 0  # daily recap of the last 24h of calls at this UTC hour (null = off)
     describe: bool = True  # look up a description (GMGN token info, then DexScreener's profile)
+    hey_research: bool = True  # Robinhood Chain calls: HEY Research Lab's building activity (free, report only)
     state_file: str = "state/calls.json"
 
 

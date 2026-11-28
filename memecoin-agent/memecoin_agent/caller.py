@@ -277,6 +277,21 @@ class Caller:
             b = f.bundle
             memeos.append(f"linked wallets hold {b.linked_supply_pct:.0f}% ({b.clusters} funder cluster"
                           f"{'s' if b.clusters != 1 else ''}" + (f", biggest {b.biggest_wallets} wallets" if b.biggest_wallets else "") + ")")
+        hey = None
+        if f.hey:
+            h = f.hey
+            parts = [f"[{h['status']}]({h['url']})"]
+            if h["measured"] and h["ships_30d"] is not None:
+                parts.append(f"{h['meaningful_30d'] or 0:.0f} meaningful of {h['ships_30d']:.0f} ships in 30d")
+            if h["commits_30d"] is not None:
+                parts.append(f"{h['commits_30d']:.0f} commits in 30d")
+            if h["last_ship"]:
+                parts.append(f"last ship {h['last_ship']}")
+            if not h["measured"]:
+                parts.append("building not measured (no repo or feed linked)")
+            parts.append("verified builder" if h["verified_builder"] else "builder not verified")
+            parts.append("project names this token" if h["token_verified"] else "project hasn't tied this token to itself")
+            hey = " · ".join(parts)
         best, worst = judge(snap, f, age, unchecked)
 
         fields = [
@@ -295,6 +310,7 @@ class Caller:
             {"name": "Safety", "value": _cut(checks, 1024), "inline": False},
             *([{"name": "LarpCheck", "value": _cut(larp, 1024), "inline": False}] if larp else []),
             *([{"name": "MEME OS", "value": _cut(" · ".join(memeos), 1024), "inline": False}] if memeos else []),
+            *([{"name": "Building (HEY Research)", "value": _cut(hey, 1024), "inline": False}] if hey else []),
             {"name": "Best", "value": _cut("\n".join(f"• {b}" for b in best) or "• nothing stands out", 1024), "inline": True},
             {"name": "Worst", "value": _cut("\n".join(f"• {w}" for w in worst) or "• nothing major found", 1024), "inline": True},
             {"name": "Why it was called", "value": _cut(why or f"{lane} lane", 1024), "inline": False},

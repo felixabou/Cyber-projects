@@ -321,7 +321,7 @@ def build_agent(cfg: Config, with_feed: bool = True) -> tuple[Agent, PumpPortalF
             find = getattr(safety, "find", None)
             larp = find(LarpCheckGate) if find else (safety if isinstance(safety, LarpCheckGate) else None)
             caller = Caller(cfg.caller, DiscordWebhook(url, cfg.caller.username), Describer(gmgn),
-                            facts=FactGatherer(gmgn, kols, larp, memeos=memeos))
+                            facts=FactGatherer(gmgn, kols, larp, memeos=memeos, hey=cfg.caller.hey_research))
             caller.telemetry = telemetry
             log.info("Discord caller on: every automatic buy is posted as a call, followed up at %s minutes",
                      ", ".join(f"{m:g}" for m in cfg.caller.follow_up_minutes))
@@ -509,7 +509,7 @@ def cmd_callertest(args: argparse.Namespace, cfg: Config) -> None:
     memeos = build_memeos(cfg) if args.with_memeos else None
     hook = DiscordWebhook(url, cfg.caller.username)
     state = Path(tempfile.mkdtemp()) / "calls.json"  # a test call doesn't count as a real call
-    caller = Caller(cfg.caller, hook, Describer(gmgn), state, facts=FactGatherer(gmgn, None, larp, memeos=memeos))
+    caller = Caller(cfg.caller, hook, Describer(gmgn), state, facts=FactGatherer(gmgn, None, larp, memeos=memeos, hey=cfg.caller.hey_research))
     print(f"Posting a TEST call for {snap.symbol} ({chain}, {snap.mint})...")
     ok = caller.call(snap, utcnow(), "test", "callertest: what a real call looks like (no trade was made)",
                      0.0, snap.price_usd, None, score=None)
