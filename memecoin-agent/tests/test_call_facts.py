@@ -173,3 +173,64 @@ def test_scan_log_records_kols_and_upgrades_an_old_header(tmp_path):
     assert list(rows[0].keys()) == COLS
     assert rows[0]["mint"] == "OLD" and rows[0]["kol_bought"] == ""
     assert rows[1]["mint"] == "MINT1" and rows[1]["kol_bought"] == "4" and rows[1]["kol_sold"] == "3"
+
+
+QH = "0x20429af7ca3b0ce4d99edbaa0693f26c5df05195"
+HEY_CARD = {"found": True, "chainId": 4663, "contractAddress": QH, "status": "shipping", "status_label": "Shipping",
+            "verified_builder": True, "token_verification": "UNVERIFIED", "activity_measured": True,
+            "activity": {"commits_30d": 194, "ships_30d": 41, "meaningful_ships_30d": 41, "last_ship": "2026-11-28"},
+            "project": {"slug": "qhooks", "name": "QHOOKS"}, "project_url": "https://heyresearch.xyz/project/qhooks"}
+
+
+def hey_api(card=HEY_CARD, status=200):
+    seen = []
+
+    def handler(request):
+        if request.url.host != "heyresearch.xyz":  # the Solana-only sources: down
+            return httpx.Response(503)
+        seen.append(request)
+        assert request.url.path == "/api/v1/scan"
+        return httpx.Response(status, json=card)
+
+    return handler, seen
+
+
+def test_hey_research_building_line_for_robinhood_calls(tmp_path):
+    handler, seen = hey_api()
+    g = FactGatherer(None, None, None, http=httpx.Client(transport=httpx.MockTransport(handler)))
+    snap = make_snap(mint=QH, chain="robinhood", pair_address=None)
+    f = g.gather(snap)
+    assert f.sources == ["HEY Research"] and f.hey["status"] == "Shipping" and f.hey["ships_30d"] == 41
+    assert dict(seen[0].url.params) == {"chain": "4663", "token": QH}
+
+    hook = FakeWebhook()
+    Caller(CallerConfig(enabled=True), hook, FakeDescriber(), tmp_path / "c.json", facts=g).call(
+        snap, NOW, "momentum", "", 25, 0.001, SafetyReport(True, None, []))
+    line = {x["name"]: x["value"] for x in hook.posts[0][0]["fields"]}["Building (HEY Research)"]
+    assert line.startswith("[Shipping](https://heyresearch.xyz/project/qhooks)")
+    assert "41 meaningful of 41 ships in 30d" in line and "194 commits in 30d" in line and "last ship 2026-11-28" in line
+    assert "verified builder" in line and "project hasn't tied this token to itself" in line
+
+
+def test_hey_research_only_on_robinhood_and_never_breaks_a_call(tmp_path):
+    handler, seen = hey_api()
+    g = FactGatherer(None, None, None, http=httpx.Client(transport=httpx.MockTransport(handler)), hey=True)
+    g.gather(make_snap())  # a Solana coin: HEY is not asked
+    assert seen == []
+    assert FactGatherer(None, None, None, http=httpx.Client(transport=httpx.MockTransport(handler)), hey=False).gather(
+        make_snap(mint=QH, chain="robinhood", pair_address=None)).hey is None
+    assert seen == []  # switched off in the config
+    for card, status in (({"error": "bad_request"}, 400), ({"found": False}, 200), ({}, 503)):
+        h, _ = hey_api(card, status)
+        f = FactGatherer(None, None, None, http=httpx.Client(transport=httpx.MockTransport(h))).gather(
+            make_snap(mint=QH, chain="robinhood", pair_address=None))
+        assert f.hey is None and f.sources == []
+    unmeasured = {**HEY_CARD, "activity_measured": False, "activity": {}, "verified_builder": False,
+                  "token_verification": "VERIFIED", "status_label": "Dormant"}
+    h, _ = hey_api(unmeasured)
+    g = FactGatherer(None, None, None, http=httpx.Client(transport=httpx.MockTransport(h)))
+    hook = FakeWebhook()
+    Caller(CallerConfig(enabled=True), hook, FakeDescriber(), tmp_path / "c.json", facts=g).call(
+        make_snap(mint=QH, chain="robinhood", pair_address=None), NOW, "momentum", "", 25, 0.001)
+    line = {x["name"]: x["value"] for x in hook.posts[0][0]["fields"]}["Building (HEY Research)"]
+    assert "building not measured" in line and "builder not verified" in line and "project names this token" in line
