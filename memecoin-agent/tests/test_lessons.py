@@ -10,7 +10,7 @@ import pytest
 
 from memecoin_agent.analytics import AFTER_COLS, ENTRY_COLS, RoundTrip
 from memecoin_agent.config import Config, LessonsConfig
-from memecoin_agent.lessons import Lessons, Rule, identities, learn_rules, postmortem, summarize
+from memecoin_agent.lessons import Lessons, Rule, identities, learn_rules, postmortem, split, summarize
 from memecoin_agent.portfolio import TRADE_COLUMNS
 from memecoin_agent.scanlog import COLS as SCAN_COLS
 from memecoin_agent.telemetry import Telemetry
@@ -76,7 +76,7 @@ def test_learns_the_losing_pattern_and_tests_it_on_trades_it_never_saw():
     assert best.feature == "chg_m5" and best.op == ">=" and 10 <= best.threshold <= 80
     assert best.test_n >= 4 and best.test_avg < -15 and best.action == "skip"
     assert "IN-SAMPLE" in best.stats_text() and "OUT-OF-SAMPLE" in best.stats_text()
-    assert "learned on the oldest 56, tested on the newest 24" in note
+    assert "learned on the oldest 56, tested on the newest 24" in note and "passed" in note and "left out" not in note
 
 
 def test_a_pattern_that_stops_losing_on_the_newest_trades_is_not_learned():
@@ -275,3 +275,39 @@ def test_the_lessons_command_reports_without_writing_the_agents_file(tmp_path, c
     out = capsys.readouterr().out
     assert "What went wrong" in out and "Learned rules: 1 on" in out and "OUT-OF-SAMPLE" in out
     assert not (tmp_path / "lessons.json").exists()
+
+
+
+def test_older_trades_still_open_when_the_holdout_begins_are_left_out_of_learning():
+    trips = history(80)
+    long_hold = trips[50]  # opened before the cut, closed a day later: inside the held-out period
+    long_hold.closed = long_hold.opened + timedelta(days=1)
+    train, test, purged = split(trips, 0.3)
+    assert purged == 1 and long_hold not in train and long_hold not in test
+    assert all(r.closed <= test[0].opened for r in train)
+    _, note = learn_rules(trips, LessonsConfig())
+    assert "1 older trade(s) left out: still open when the held-out trades began" in note
+
+
+def test_the_held_out_trades_never_choose_a_rule_or_its_action():
+    """Held-out trades that would favour another threshold (mid-sized pumps won there, only the biggest lost) must
+    not move the rule the learning trades chose: the old learner picked 43.4 here instead of 12.9."""
+    base, _ = learn_rules(history(80), LessonsConfig())
+    shifted = history(80)
+    for r in shifted[56:]:
+        if 13 <= float(r.entry["chg_m5"]) < 50:
+            r.pnl = 0.3 * r.cost
+    moved, _ = learn_rules(shifted, LessonsConfig())
+    pick = lambda rs: [(r.id, r.action, r.train_n, round(r.train_lost, 6)) for r in rs if r.feature == "chg_m5"]  # noqa: E731
+    assert pick(base) and pick(moved) in ([], pick(base))  # the same rule, or dropped by its one pass/fail test
+
+
+def test_action_comes_from_the_learning_trades_not_the_holdout():
+    trips = history(80)
+    cut = int(round(80 * 0.7))
+    for r in trips[:cut]:  # learning-set losers lose only a little: average around -12%, so half size
+        if r.pnl < 0:
+            r.pnl = -0.12 * r.cost
+    rules, _ = learn_rules(trips, LessonsConfig())
+    chg = [r for r in rules if r.feature == "chg_m5"]
+    assert chg and chg[0].action == "half" and chg[0].test_avg < -15  # the held-out -30%+ losses didn't make it skip

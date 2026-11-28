@@ -17,9 +17,11 @@ Three parts, all fed by the files the agent already writes (trades.csv, entries.
    deployer behind many coins) are never remembered: listed in ignore_deployers, or seen deploying 3+ coins.
 
 3. Learned rules (learn_rules): entry patterns that our losing trades shared, like "up 40%+ in the last 5 minutes"
-   or "buy/sell ratio under 1.1". Each candidate rule is learned on the older trades and kept only if the trades it
-   matches ALSO lost on the newest holdout_share of trades, which the learner never saw (out-of-sample). A kept
-   rule skips matching coins (held-out matched trades averaged below skip_below_pct) or halves their size.
+   or "buy/sell ratio under 1.1". Rules are learned on the older trades: only those that had also closed before the
+   newest holdout_share of trades began (an older trade still open then is left out, its outcome came too late).
+   Everything about a rule is chosen there: its threshold, skip (its trades averaged below skip_below_pct) or half
+   size, which of two overlapping rules stays, and the order. Then each chosen rule meets the newest trades once,
+   pass or fail: it is kept only if the trades it matches ALSO lost there (out-of-sample).
 
    Many candidate rules are tried, so some will pass by luck: that is why each needs the out-of-sample test, an
    expiry (expiry_days, then it must pass again on the newer data), and a retirement check (the coins a skip rule
@@ -236,10 +238,11 @@ class Rule:
     train_n: int = 0
     train_avg: float = 0.0  # matched trades' average % (learning set, in-sample)
     train_rest: float = 0.0  # the other trades' average %
+    train_lost: float = 0.0  # dollars the learning set's matched trades lost (how rules are chosen and ranked)
     test_n: int = 0
     test_avg: float = 0.0  # matched trades' average % on the held-out newest trades (out-of-sample)
     test_rest: float = 0.0
-    test_saved: float = 0.0  # dollars the held-out matched trades lost (what skipping them would have saved)
+    test_saved: float = 0.0  # dollars the held-out matched trades lost (reported only: never used to choose)
     status: str = "candidate"  # candidate / active / retired
     activated_at: str | None = None
     expires_at: str | None = None
@@ -281,22 +284,39 @@ def _threshold(values: list[float], q: float) -> float:
     return float(f"{x:.3g}")  # a readable number
 
 
+def split(trips: list[RoundTrip], holdout_share: float) -> tuple[list[RoundTrip], list[RoundTrip], int]:
+    """(learning set, held-out set, trades purged): the newest holdout_share of trades by open time are held out;
+    the learning set is the older trades that had also CLOSED before the first held-out trade opened. An older trade
+    still open then is purged: its outcome was only known during the held-out period."""
+    usable = sorted(trips, key=lambda r: r.opened)
+    cut = int(round(len(usable) * (1 - holdout_share)))
+    test = usable[cut:]
+    if not test:
+        return usable, [], 0
+    start = test[0].opened
+    train = [r for r in usable[:cut] if r.closed is not None and r.closed <= start]
+    return train, test, cut - len(train)
+
+
 def learn_rules(trips: list[RoundTrip], cfg: LessonsConfig) -> tuple[list[Rule], str]:
-    """Candidate rules that held up out-of-sample, best first, and a one-line note on the data."""
-    usable = sorted((r for r in trips if r.closed is not None and r.cost > 0 and r.entry), key=lambda r: r.opened)
+    """Rules that held up out-of-sample, best (by the learning set) first, and a one-line note on the data.
+
+    Everything is chosen on the learning set alone: each feature's threshold, skip or half size, which of two
+    overlapping rules stays, and the order. The held-out trades are then used once per chosen rule, pass or fail,
+    and their numbers are only reported. So the held-out numbers are an honest estimate, except that several rules
+    are tested at once (the note says how many): some passes can still be luck."""
+    usable = [r for r in trips if r.closed is not None and r.cost > 0 and r.entry]
     if len(usable) < cfg.min_trades:
         return [], f"watching: {len(usable)} finished trades with entry data, rules start at {cfg.min_trades}"
-    cut = int(round(len(usable) * (1 - cfg.holdout_share)))
-    train, test = usable[:cut], usable[cut:]
+    train, test, purged = split(usable, cfg.holdout_share)
     lanes = ["*"] + sorted({r.entry.get("lane") or "" for r in train} - {""})
-    found: dict[tuple[str, str], Rule] = {}
+    chosen: dict[tuple[str, str], Rule] = {}
     for lane in lanes:
         tr = [r for r in train if lane == "*" or r.entry.get("lane") == lane]
-        te = [r for r in test if lane == "*" or r.entry.get("lane") == lane]
-        if len(tr) < cfg.min_matched_train * 2 or len(te) < cfg.min_matched_test:
+        if len(tr) < cfg.min_matched_train * 2:
             continue
-        if lane != "*" and len(tr) == len(train) and len(te) == len(test):
-            continue  # every trade is in this lane: the all-lanes rules already say it
+        if lane != "*" and len(tr) == len(train):
+            continue  # every learning trade is in this lane: the all-lanes rules already say it
         for feat, (_, ops, _) in FEATURES.items():
             vals = [v for v in (_f(r.entry.get(feat)) for r in tr) if v is not None]
             if len(vals) < cfg.min_matched_train * 2:
@@ -304,18 +324,23 @@ def learn_rules(trips: list[RoundTrip], cfg: LessonsConfig) -> tuple[list[Rule],
             for op in ops:
                 for q in QUANTILES[op]:
                     rule = Rule(feat, op, _threshold(vals, q), lane)
-                    if _evaluate(rule, tr, te, cfg):
+                    if _learn(rule, tr, cfg):  # the learning set's verdict only
                         key = (lane, feat)
-                        if key not in found or rule.test_saved < found[key].test_saved:
-                            found[key] = rule
-    for (lane, feat), rule in list(found.items()):  # a lane rule the all-lanes rule already covers adds nothing
-        if lane != "*" and ("*", feat) in found and found[("*", feat)].op == rule.op:
-            del found[(lane, feat)]
-    rules = sorted(found.values(), key=lambda r: r.test_saved)  # most money the held-out losers lost first
-    return rules, f"{len(usable)} finished trades: learned on the oldest {len(train)}, tested on the newest {len(test)}"
+                        if key not in chosen or rule.train_lost < chosen[key].train_lost:
+                            chosen[key] = rule
+    for (lane, feat), rule in list(chosen.items()):  # a lane rule the all-lanes rule already covers adds nothing
+        if lane != "*" and ("*", feat) in chosen and chosen[("*", feat)].op == rule.op:
+            del chosen[(lane, feat)]
+    tested = sorted(chosen.values(), key=lambda r: r.train_lost)  # most money the learning set's matches lost first
+    passed = [r for r in tested if _holdout(r, [t for t in test if r.lane == "*" or t.entry.get("lane") == r.lane], cfg)]
+    note = (f"{len(usable)} finished trades: learned on the oldest {len(train)}"
+            + (f" ({purged} older trade(s) left out: still open when the held-out trades began)" if purged else "")
+            + f", tested on the newest {len(test)}; {len(tested)} rule(s) tested on them, {len(passed)} passed")
+    return passed, note
 
 
-def _evaluate(rule: Rule, train: list[RoundTrip], test: list[RoundTrip], cfg: LessonsConfig) -> bool:
+def _learn(rule: Rule, train: list[RoundTrip], cfg: LessonsConfig) -> bool:
+    """Does the rule pick out losing trades in the learning set? Fills its learning stats and action."""
     lane_of = lambda r: r.entry.get("lane") or ""  # noqa: E731
     m = [r for r in train if rule.matches_row(r.entry, lane_of(r))]
     rest = [r for r in train if r not in m]
@@ -324,17 +349,23 @@ def _evaluate(rule: Rule, train: list[RoundTrip], test: list[RoundTrip], cfg: Le
     avg_m, avg_rest = _mean([r.pct for r in m]), _mean([r.pct for r in rest])
     if avg_m >= 0 or avg_m > avg_rest - cfg.min_gap_pct:
         return False
+    rule.train_n, rule.train_avg, rule.train_rest = len(m), avg_m, avg_rest
+    rule.train_lost = sum(r.pnl for r in m)
+    rule.action = "skip" if avg_m <= cfg.skip_below_pct else "half"
+    return True
+
+
+def _holdout(rule: Rule, test: list[RoundTrip], cfg: LessonsConfig) -> bool:
+    """One pass/fail test on the held-out trades. Nothing about the rule is changed by it except its reported stats."""
+    lane_of = lambda r: r.entry.get("lane") or ""  # noqa: E731
     mt = [r for r in test if rule.matches_row(r.entry, lane_of(r))]
     rest_t = [r for r in test if r not in mt]
+    rule.test_n = len(mt)
+    rule.test_avg, rule.test_rest, rule.test_saved = _mean([r.pct for r in mt]), _mean([r.pct for r in rest_t]), \
+        sum(r.pnl for r in mt)
     if len(mt) < cfg.min_matched_test:
         return False
-    avg_mt, avg_rest_t, lost = _mean([r.pct for r in mt]), _mean([r.pct for r in rest_t]), sum(r.pnl for r in mt)
-    if avg_mt >= 0 or (rest_t and avg_mt >= avg_rest_t) or lost >= 0:
-        return False
-    rule.train_n, rule.train_avg, rule.train_rest = len(m), avg_m, avg_rest
-    rule.test_n, rule.test_avg, rule.test_rest, rule.test_saved = len(mt), avg_mt, avg_rest_t, lost
-    rule.action = "skip" if avg_mt <= cfg.skip_below_pct else "half"
-    return True
+    return rule.test_avg < 0 and (not rest_t or rule.test_avg < rule.test_rest) and rule.test_saved < 0
 
 
 # -- the live object --------------------------------------------------------------------------------------------------
@@ -612,8 +643,9 @@ class Lessons:
         for c in waiting[:3]:
             out.append(f"  passed, not on (max {self.cfg.max_active} on): {c.describe()}; {c.stats_text()}")
         out.append(f"  {self.note or 'not learned yet'}")
-        out.append("Rules are tested on trades the learner never saw, but many rules are tried, so a pass can still be "
-                   "luck; each expires unless it keeps holding up. Lessons only skip or shrink buys.")
+        out.append("Each rule is chosen on the older trades only, then tested once on newer trades the learner never saw. "
+                   "Several rules share that test (count above), so a pass can still be luck; each expires unless it "
+                   "keeps holding up. Lessons only skip or shrink buys.")
         return out
 
     def _weekly(self, now: datetime) -> None:

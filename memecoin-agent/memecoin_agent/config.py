@@ -590,7 +590,8 @@ class LessonsConfig:
     - Bad actors: the deployer wallet, website and X account of a coin that rugged us are remembered, and new coins
       tied to any of them are skipped.
     - Learned rules: entry patterns our losing trades shared, learned on older trades and kept only when they also
-      lose on the newest trades the learner never saw. An active rule can only skip a coin or halve its size; it
+      lose on the newest trades the learner never saw (used once, pass or fail; older trades still open when those
+      began are left out of learning). An active rule can only skip a coin or halve its size; it
       expires after expiry_days unless it still holds up, and is retired early when the coins it skipped did well.
 
     Nothing here removes or loosens a check."""
@@ -612,7 +613,7 @@ class LessonsConfig:
     min_matched_test: int = 4
     max_match_share: float = 0.4  # a rule may not match more than this share of trades (it would stop trading)
     min_gap_pct: float = 10.0  # matched trades must average this many points worse than the rest (learning set)
-    skip_below_pct: float = -15.0  # held-out matched trades averaging below this: skip; otherwise half size
+    skip_below_pct: float = -15.0  # matched learning trades averaging below this: skip; otherwise half size
     max_active: int = 3
     expiry_days: float = 14.0
     retire_min_skipped: int = 10  # retire a skip rule once this many coins it skipped are measured...
