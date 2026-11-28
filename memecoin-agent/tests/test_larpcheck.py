@@ -73,6 +73,7 @@ class Clock:
 
 
 def make_gate(fake, clock=None, policy="fallback", **cfg):
+    cfg.setdefault("spend_credits", True)  # these tests cover the paid checks; spend_credits: false has its own tests
     client = LarpCheckClient("lc_test", client=httpx.Client(transport=httpx.MockTransport(fake)))
     return LarpCheckGate(LarpCheckConfig(**cfg), client, clock=clock or Clock(), today=lambda: "2026-10-22", policy=policy)
 
@@ -204,6 +205,7 @@ def held(mint="H1", symbol="HELD"):
 
 
 def review_gate(fake, clock=None, policy="fallback", **cfg):
+    cfg.setdefault("spend_credits", True)
     client = LarpCheckClient("lc_test", client=httpx.Client(transport=httpx.MockTransport(fake)))
     return LarpCheckGate(LarpCheckConfig(**cfg), client, clock=clock or Clock(), today=lambda: "2026-10-22", policy=policy)
 

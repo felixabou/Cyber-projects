@@ -30,6 +30,10 @@ log = logging.getLogger(__name__)
 
 GREEN, ORANGE, BLUE, GREY = 0x2ECC71, 0xE67E22, 0x3498DB, 0x95A5A6
 MAX_TRIES = 5  # a call Discord keeps refusing is dropped after this many posts (the log says why)
+RETRIES_PER_TICK = 2  # failed calls re-posted per tick at most, so a Discord outage can't hold up the trading loop
+RETRY_TIMEOUT_S = 5.0  # a re-post waits this long for Discord at most
+RETRY_BASE_S, RETRY_MAX_S = 30.0, 600.0  # wait before the next attempt: 30s, 60s, 120s... up to 10 minutes,
+# or longer when Discord says so (its retry_after on a 429)
 DESCRIPTION_KEYS = ("description", "intro", "introduction", "summary", "narrative", "desc")
 DEX_PROFILE_FEEDS = ("/token-profiles/latest/v1", "/token-boosts/latest/v1", "/token-boosts/top/v1")
 LANE_LABEL = {"launch": "LAUNCH", "sniper": "SNIPE", "lowcap": "LOW-CAP", "momentum": "MOMENTUM",
@@ -126,26 +130,35 @@ class DiscordWebhook:
         self.url, self.username, self.sleep = url, username, sleep
         self.http = http or httpx.Client(timeout=10.0)
         self.last_error = ""
+        self.retry_after: float | None = None  # seconds Discord asked us to wait (429), from the last post
 
-    def post(self, content: str = "", embeds: list[dict] | None = None) -> bool:
+    def post(self, content: str = "", embeds: list[dict] | None = None, wait_on_limit: bool = True,
+             timeout: float | None = None) -> bool:
+        """Post a message. wait_on_limit: on a 429, sleep Discord's retry_after (up to 5s) and try once more;
+        without it, give up at once and leave the wait in retry_after for the caller to schedule."""
         payload = {"username": self.username, "embeds": [clean(e) for e in (embeds or [])[:10]],
                    "allowed_mentions": {"parse": []}}
         if content:
             payload["content"] = content[:2000]
-        self.last_error = ""
+        self.last_error, self.retry_after = "", None
         for attempt in range(2):
             try:
-                resp = self.http.post(self.url, json=payload)
+                resp = self.http.post(self.url, json=payload, **({"timeout": timeout} if timeout else {}))
             except httpx.HTTPError as exc:
                 log.warning("Discord post failed (%s)", type(exc).__name__)
                 return False
-            if resp.status_code == 429 and attempt == 0:
+            if resp.status_code == 429:
                 try:
                     wait = float(resp.json().get("retry_after", 1.0))
                 except (ValueError, AttributeError):
                     wait = 1.0
-                self.sleep(min(max(wait, 0.5), 5.0))
-                continue
+                self.retry_after = wait
+                if attempt == 0 and wait_on_limit:
+                    self.sleep(min(max(wait, 0.5), 5.0))
+                    continue
+                self.last_error = f"rate limited (retry after {wait:g}s)"
+                log.warning("Discord post rate limited: retry after %gs", wait)
+                return False
             if resp.status_code >= 400:
                 # Discord's reply names the field it refused; it never contains the webhook URL.
                 self.last_error = f"HTTP {resp.status_code}: {resp.text[:300]}"
@@ -178,7 +191,9 @@ class Caller:
         self.telemetry: Any = None  # telemetry.Telemetry, for the recap's "blocked by regime / history" counts
         self.state_path = Path(state_path or cfg.state_file)
         self.calls: list[Call] = []
-        self.unsent: list[dict] = []  # calls Discord didn't take yet: {"embed", "tries", "symbol"}, retried each tick
+        # Calls Discord didn't take yet: {"embed", "tries", "symbol", "next_at"} (next_at: epoch seconds of the next
+        # attempt). A few are re-posted each tick, each once its wait is over; saved after every attempt.
+        self.unsent: list[dict] = []
         self.last_recap: str | None = None
         self._load()
 
@@ -282,7 +297,10 @@ class Caller:
             h = f.hey
             parts = [f"[{h['status']}]({h['url']})"]
             if h["measured"] and h["ships_30d"] is not None:
-                parts.append(f"{h['meaningful_30d'] or 0:.0f} meaningful of {h['ships_30d']:.0f} ships in 30d")
+                if h["meaningful_30d"] is None:  # not reported: say what is known, never a made-up zero
+                    parts.append(f"{h['ships_30d']:.0f} ships in 30d")
+                else:
+                    parts.append(f"{h['meaningful_30d']:.0f} meaningful of {h['ships_30d']:.0f} ships in 30d")
             if h["commits_30d"] is not None:
                 parts.append(f"{h['commits_30d']:.0f} commits in 30d")
             if h["last_ship"]:
@@ -359,33 +377,42 @@ class Caller:
         if ok:
             log.info("Called %s (%s) on Discord", snap.symbol, snap.chain)
         else:
-            self.unsent.append({"embed": embed, "tries": 1, "symbol": snap.symbol})
+            self.unsent.append({"embed": embed, "tries": 1, "symbol": snap.symbol,
+                                "next_at": now.timestamp() + self._wait(1)})
             log.warning("Discord call for %s not sent (%s); retrying on the next ticks", snap.symbol,
                         getattr(self.webhook, "last_error", "") or "no reply")
         self._save()
         return ok
 
-    def _retry_unsent(self) -> None:
-        if not self.unsent:
-            return
-        left = []
-        for u in self.unsent:
-            if self.webhook.post(embeds=[u["embed"]]):
+    def _wait(self, tries: int) -> float:
+        """Seconds before the next attempt: doubling from RETRY_BASE_S, or Discord's retry_after if longer."""
+        backoff = min(RETRY_BASE_S * 2 ** (tries - 1), RETRY_MAX_S)
+        asked = getattr(self.webhook, "retry_after", None)
+        return max(backoff, float(asked)) if isinstance(asked, (int, float)) else backoff
+
+    def _retry_unsent(self, now: datetime) -> None:
+        """Re-post at most RETRIES_PER_TICK waiting calls whose wait is over; save after every attempt, so a
+        restart never loses a try and a call is never posted more than MAX_TRIES times."""
+        t = now.timestamp()
+        due = [u for u in self.unsent if float(u.get("next_at") or 0) <= t][:RETRIES_PER_TICK]
+        for u in due:
+            ok = self.webhook.post(embeds=[u["embed"]], wait_on_limit=False, timeout=RETRY_TIMEOUT_S)
+            if ok:
                 log.info("Called %s on Discord (retry %d)", u.get("symbol", "?"), u["tries"])
-                continue
-            u["tries"] += 1
-            if u["tries"] < MAX_TRIES:
-                left.append(u)
+                self.unsent.remove(u)
             else:
-                log.error("Discord call for %s dropped after %d tries: %s", u.get("symbol", "?"), u["tries"],
-                          getattr(self.webhook, "last_error", "") or "no reply")
-        if left != self.unsent:
-            self.unsent = left
+                u["tries"] = int(u.get("tries", 1)) + 1
+                if u["tries"] >= MAX_TRIES:
+                    log.error("Discord call for %s dropped after %d tries: %s", u.get("symbol", "?"), u["tries"],
+                              getattr(self.webhook, "last_error", "") or "no reply")
+                    self.unsent.remove(u)
+                else:
+                    u["next_at"] = t + self._wait(u["tries"])
             self._save()
 
     # -- follow-ups and recap ---------------------------------------------------------------------
     def tick(self, now: datetime, fetch: Callable[[list[str]], dict[str, TokenSnapshot]]) -> None:
-        self._retry_unsent()
+        self._retry_unsent(now)
         due: list[tuple[Call, float]] = []
         for c in self.calls:
             age = (now - datetime.fromisoformat(c.called_at)).total_seconds() / 60

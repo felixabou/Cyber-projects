@@ -548,5 +548,6 @@ class AgentRunner:
         if gate is None:
             missing = safety.find(MissingLarpCheck) if isinstance(safety, CompositeSafety) else None
             return None if missing is None else {"policy": missing.policy, "no_key": True, "counters": dict(missing.counters)}
-        return {"on_unchecked": gate.cfg.on_unchecked, "checks_left_today": gate.checks_left_today(),
+        return {"on_unchecked": gate.cfg.on_unchecked if gate.cfg.spend_credits else "allow",
+                "spend_credits": gate.cfg.spend_credits, "checks_left_today": gate.checks_left_today(),
                 "verdicts_seen": len(gate.last_verdicts), "policy": gate.policy, "counters": dict(gate.counters)}

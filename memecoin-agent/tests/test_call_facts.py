@@ -234,3 +234,14 @@ def test_hey_research_only_on_robinhood_and_never_breaks_a_call(tmp_path):
         make_snap(mint=QH, chain="robinhood", pair_address=None), NOW, "momentum", "", 25, 0.001)
     line = {x["name"]: x["value"] for x in hook.posts[0][0]["fields"]}["Building (HEY Research)"]
     assert "building not measured" in line and "builder not verified" in line and "project names this token" in line
+
+
+def test_hey_total_ships_without_a_meaningful_count_never_reads_as_zero(tmp_path):
+    card = {**HEY_CARD, "activity": {"ships_30d": 7, "last_ship": "2026-11-27"}}
+    h, _ = hey_api(card)
+    g = FactGatherer(None, None, None, http=httpx.Client(transport=httpx.MockTransport(h)))
+    hook = FakeWebhook()
+    Caller(CallerConfig(enabled=True), hook, FakeDescriber(), tmp_path / "c.json", facts=g).call(
+        make_snap(mint=QH, chain="robinhood", pair_address=None), NOW, "momentum", "", 25, 0.001)
+    line = {x["name"]: x["value"] for x in hook.posts[0][0]["fields"]}["Building (HEY Research)"]
+    assert "7 ships in 30d" in line and "meaningful" not in line

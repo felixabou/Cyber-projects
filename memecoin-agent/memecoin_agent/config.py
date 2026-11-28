@@ -238,6 +238,10 @@ class LarpCheckConfig:
     url: str = "https://larpcheck.app/mcp"
     # The LARPCHECK_API_KEY environment variable wins over this file.
     api_key_file: str | None = "~/.config/larpcheck/api_key"
+    # LarpCheck charges credits to start a check and to open someone else's full report. Off: neither ever happens,
+    # whatever on_unchecked, max_checks_per_day and max_report_opens_per_day say; only the free lookups run (a bad
+    # verdict someone else got still blocks a buy and sells a held coin; Discord calls still show it).
+    spend_credits: bool = False
     reject_verdicts: list[str] = field(default_factory=lambda: ["LARP", "LIKELY LARP", "SCAM"])
     # Coin stamps are OK / NEUTRAL / SKETCHY / RIGGED (how fair the coin is for a buyer).
     reject_coin_stamps: list[str] = field(default_factory=lambda: ["RIGGED"])
@@ -248,7 +252,7 @@ class LarpCheckConfig:
     #   fallback: the other safety checks (MEME OS, RugCheck, Jupiter, GMGN, the honeypot test) decide
     # A bad verdict (reject_verdicts / reject_coin_stamps) blocks the coin under both.
     paper_policy: str = "fallback"
-    live_policy: str = "strict"
+    live_policy: str = "fallback"  # strict only makes sense with spend_credits on: few coins have a verdict otherwise
     # A coin nobody has checked yet: "check" (start one, spending a daily credit; buy only once it passes or,
     # under fallback, once the check is unavailable), "reject" (never buy it), or "allow" (start nothing; the
     # policy above decides).
@@ -578,6 +582,51 @@ class LearningConfig:
 
 
 @dataclass
+class LessonsConfig:
+    """The agent learning from its own mistakes (lessons.Lessons; read it with `memecoin-agent lessons`).
+
+    - Post-mortems: every closed losing trade gets a label (rug, LarpCheck flag, sold too early, chased a pump,
+      slow bleed, stopped out).
+    - Bad actors: the deployer wallet, website and X account of a coin that rugged us are remembered, and new coins
+      tied to any of them are skipped.
+    - Learned rules: entry patterns our losing trades shared, learned on older trades and kept only when they also
+      lose on the newest trades the learner never saw (used once, pass or fail; older trades still open when those
+      began are left out of learning). An active rule can only skip a coin or halve its size; it
+      expires after expiry_days unless it still holds up, and is retired early when the coins it skipped did well.
+
+    Nothing here removes or loosens a check."""
+
+    enabled: bool = True
+    file: str = "state/lessons.json"
+    block_bad_actors: bool = True
+    bad_actor_days: float = 90.0  # a remembered deployer, site or X account is forgotten after this
+    rug_loss_pct: float = 80.0  # a closed trade losing this much (or exited as "liquidity pulled") counts as a rug
+    resolve_deployer: bool = True  # look up each candidate's deployer (RugCheck on Solana, GoPlus on EVM chains)
+    # Shared deployers (launchpad factories) are never remembered: blocking one would block every coin it launches.
+    ignore_deployers: list[str] = field(default_factory=lambda: ["0x3711cea4feade896c913c68f01eda97cb06d1a42"])
+    learn_rules: bool = True
+    auto_apply: bool = True  # validated rules switch on by themselves (paper and live); false: shown only
+    relearn_hours: float = 6.0
+    min_trades: int = 60  # finished trades with entry data before any rule is learned
+    # Trades by time: learning (the oldest), validation (holdout_share: each rule's one pass/fail test), final
+    # (final_share, the newest: used for no decision, only to measure the rules that passed). 0 = no final period.
+    holdout_share: float = 0.25
+    final_share: float = 0.2
+    min_matched_train: int = 8
+    min_matched_test: int = 4
+    max_match_share: float = 0.4  # a rule may not match more than this share of trades (it would stop trading)
+    min_gap_pct: float = 10.0  # matched trades must average this many points worse than the rest (learning set)
+    skip_below_pct: float = -15.0  # matched learning trades averaging below this: skip; otherwise half size
+    max_active: int = 3
+    expiry_days: float = 14.0
+    retire_min_skipped: int = 10  # retire a skip rule once this many coins it skipped are measured...
+    retire_avg_ret_1h: float = 5.0  # ...and they averaged at least this 1h return (they did fine)
+    weekly_post: bool = True  # "what I learned" to Discord (needs the caller's webhook)
+    weekly_post_weekday: int = 0  # Monday
+    weekly_post_hour_utc: int = 1
+
+
+@dataclass
 class ExportConfig:
     """No longer used: the hourly trade files are gone. Every trade is in agent.trades_csv, and the
     dashboard and Telegram download this session's, the last 1-24 hours' or all of them. Kept so
@@ -786,6 +835,7 @@ class Config:
     regime: RegimeConfig = field(default_factory=RegimeConfig)
     discovery: DiscoveryConfig = field(default_factory=DiscoveryConfig)
     learning: LearningConfig = field(default_factory=LearningConfig)
+    lessons: LessonsConfig = field(default_factory=LessonsConfig)
     watch: WatchConfig = field(default_factory=WatchConfig)
     caller: CallerConfig = field(default_factory=CallerConfig)
     unchecked: UncheckedConfig = field(default_factory=UncheckedConfig)
@@ -889,6 +939,18 @@ class Config:
             raise ValueError("learning.min_size_factor must be in (0, 1] and learning.max_size_factor >= 1")
         if not lc.chains:
             raise ValueError("lowcap.chains must contain at least one chain")
+        ls = self.lessons
+        if not 0 < ls.holdout_share < 1 or not 0 <= ls.final_share < 1 or ls.holdout_share + ls.final_share > 0.7:
+            raise ValueError("lessons.holdout_share must be in (0, 1), final_share in [0, 1), and together at most 0.7 "
+                             "(the learning period needs the rest)")
+        if not 0 < ls.max_match_share <= 1:
+            raise ValueError("lessons.max_match_share must be in (0, 1]")
+        if ls.min_trades < 10 or ls.min_matched_train < 3 or ls.min_matched_test < 2 or ls.max_active < 0:
+            raise ValueError("lessons.min_trades >= 10, min_matched_train >= 3, min_matched_test >= 2, max_active >= 0")
+        if ls.skip_below_pct > 0 or ls.min_gap_pct < 0 or ls.expiry_days <= 0 or ls.relearn_hours <= 0:
+            raise ValueError("lessons.skip_below_pct must be <= 0, min_gap_pct >= 0, expiry_days and relearn_hours > 0")
+        if not 0 <= ls.weekly_post_weekday <= 6 or not 0 <= ls.weekly_post_hour_utc <= 23:
+            raise ValueError("lessons.weekly_post_weekday must be 0-6 and weekly_post_hour_utc 0-23")
 
 
 _SECTIONS: dict[str, type] = {
@@ -921,6 +983,7 @@ _SECTIONS: dict[str, type] = {
     "regime": RegimeConfig,
     "discovery": DiscoveryConfig,
     "learning": LearningConfig,
+    "lessons": LessonsConfig,
 }
 
 

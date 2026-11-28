@@ -8,6 +8,7 @@ Stages, in the order a candidate meets them:
     larpcheck   a bad LarpCheck verdict, or no verdict under the strict policy
     regime      the market-regime gate (market falling)
     history     the scan-log track record (group rugs too often / returns too little)
+    lessons     the agent's own lessons: a remembered bad actor (deployer, site, X account), or a learned rule
     risk        entries paused or limited (kill switch, daily loss, max positions, balance, lane cap)
     execution   paper-only chains in live mode, preflight refusals, failed buys
 
@@ -33,7 +34,7 @@ from typing import Any, Callable
 
 log = logging.getLogger(__name__)
 
-STAGES = ("discovery", "filters", "safety", "larpcheck", "regime", "history", "risk", "execution")
+STAGES = ("discovery", "filters", "safety", "larpcheck", "regime", "history", "lessons", "risk", "execution")
 ROTATE_BYTES = 20 * 1024 * 1024
 
 

@@ -105,6 +105,21 @@ learning:                     # track record from the scan log (agent.scan_log_f
   min_size_factor: 0.6        # position size scales between these with the group's average 1h return
   max_size_factor: 1.25
 
+lessons:                      # learning from our own trades (`memecoin-agent lessons`); only skips or shrinks buys
+  enabled: true
+  block_bad_actors: true      # skip new coins from the deployer, website or X account of a coin that rugged us
+  bad_actor_days: 90
+  rug_loss_pct: 80            # a trade that lost this much (or "liquidity pulled") counts as a rug
+  ignore_deployers: ["0x3711cea4feade896c913c68f01eda97cb06d1a42"]  # launchpad factories (Pons), never blocked
+  learn_rules: true
+  auto_apply: true            # learned rules switch on by themselves, paper and live (false: shown only)
+  min_trades: 60              # finished trades before any rule is learned
+  holdout_share: 0.25         # validation: the next 25% of trades, one pass/fail test per rule
+  final_share: 0.2            # final: the newest 20%, used for no decision, only to measure the rules (0 = none)
+  max_active: 3
+  expiry_days: 14             # then a rule must still hold up on the newer trades
+  weekly_post: true           # "What I learned this week" to Discord, Mondays 01:00 UTC
+
 execution:
   mode: paper                # paper | live  (live also needs MEMECOIN_AGENT_CONFIRM_LIVE=yes)
   slippage_bps: 300
@@ -161,12 +176,13 @@ larpcheck:
   # or this file. Looking up verdicts is free. A bad verdict (below) blocks a coin under both policies.
   enabled: true
   api_key_file: ~/.config/larpcheck/api_key
+  spend_credits: false            # false: never start a check or open a report (both cost credits); free lookups only
   reject_verdicts: [LARP, LIKELY LARP, SCAM]
   reject_coin_stamps: [RIGGED]    # stamps: OK / NEUTRAL / SKETCHY / RIGGED
   min_coin_score: null
   paper_policy: fallback          # LarpCheck has no verdict (down, no key, no credits, unchecked, check unfinished): strict = no buy; fallback = the other checks decide
-  live_policy: strict             # the same for live trading; keep strict
-  on_unchecked: check             # check (spends a daily credit; buys once it passes, or per the policy if it can't) | reject | allow (start nothing; the policy decides)
+  live_policy: fallback           # the same for live trading; strict only with spend_credits: true (few coins have a verdict otherwise)
+  on_unchecked: check             # with spend_credits: true: check (spends a daily credit) | reject | allow (start nothing; the policy decides)
   max_checks_per_day: 4           # free plan: 5 credits a day
   pending_max_minutes: 5          # a buy waits this long for a running check; then the policy decides
   # Held coins: re-read the verdict every few minutes (free). When LarpCheck flags one, read its
