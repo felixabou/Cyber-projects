@@ -132,6 +132,7 @@ def parse_pair(pair: dict[str, Any]) -> TokenSnapshot | None:
         url=pair.get("url") or "",
         links=[str(x["url"]) for x in [*(info.get("websites") or []), *(info.get("socials") or [])]
                if isinstance(x, dict) and x.get("url")],
+        image_url=info.get("imageUrl") if isinstance(info.get("imageUrl"), str) else "",
     )
 
 

@@ -55,6 +55,7 @@ class TokenSnapshot:
     sells_h24: int = 0
     # Set by the agent for the unchecked lane (chains no safety check covers): paper only, capped, labelled.
     unchecked: bool = False
+    image_url: str = ""  # the token's logo as DexScreener lists it (shown on the dashboard)
 
     def age_minutes(self, now: datetime) -> float | None:
         if self.pair_created_at is None:

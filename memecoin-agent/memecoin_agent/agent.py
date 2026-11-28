@@ -78,6 +78,7 @@ class Agent:
         # each non-Solana token lives on (held positions carry their own).
         self.multichain = multichain
         self.chains: dict[str, str] = {}
+        self.images: dict[str, str] = {}  # mint -> logo URL from the last snapshot that had one (dashboard)
         # Copy lane (data.copytrade.CopyTracker): low caps bought only when a tracked wallet buys them.
         self.copy_tracker = copy_tracker
         # Long-term lane (data.longterm.LongTermScanner): old, worn-down coins that still trade daily.
@@ -223,7 +224,16 @@ class Agent:
                     out.update(self.multichain.snapshots_on(chain, group))
             except Exception as exc:
                 log.warning("Market data fetch failed (%s): %s", chain, exc)
+        self.note_images(out.values())
         return out
+
+    def note_images(self, snaps: Any) -> None:
+        """Remember each token's logo URL so the dashboard can show it."""
+        for s in snaps:
+            if getattr(s, "image_url", ""):
+                self.images[s.mint] = s.image_url
+        if len(self.images) > 3000:  # keep held tokens, drop the rest
+            self.images = {m: u for m, u in self.images.items() if m in self.pf.positions}
 
     def exits_for(self, pos: Any) -> Any:
         """Exit settings for a position: exits.lanes overrides for its lane; long-term holds get their own
@@ -1256,6 +1266,7 @@ class Agent:
 
     def _record_scan(self, now: datetime, evals: list[EntryEvaluation], outcomes: dict[str, str]) -> None:
         self.last_scan_at = now
+        self.note_images(e.snapshot for e in evals)
         if self.scanlog is not None:
             try:
                 extras = {}
@@ -1276,6 +1287,7 @@ class Agent:
                 "liquidity_usd": e.snapshot.liquidity_usd, "market_cap_usd": e.snapshot.market_cap_usd,
                 "price_change_m5": e.snapshot.price_change_m5, "price_change_h1": e.snapshot.price_change_h1,
                 "buy_sell_ratio_h1": e.snapshot.buy_sell_ratio_h1, "age_minutes": e.snapshot.age_minutes(now),
+                "has_image": bool(e.snapshot.image_url),
             }
             for e in evals
         ]

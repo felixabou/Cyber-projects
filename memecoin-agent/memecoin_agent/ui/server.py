@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from .images import TokenImages
 from .runner import AgentRunner, LogBuffer, token_view
 
 log = logging.getLogger(__name__)
@@ -81,7 +82,7 @@ class DashboardServer(ThreadingHTTPServer):
 
     def __init__(self, runner: AgentRunner, logs: LogBuffer, host: str = "127.0.0.1", port: int = 8787,
                  password: str | None = None, config_dict: dict[str, Any] | None = None,
-                 share_password: str | None = None) -> None:
+                 share_password: str | None = None, token_images: TokenImages | None = None) -> None:
         if not is_loopback(host) and not password:
             raise ValueError(f"Refusing to serve the dashboard on {host} without a password "
                              "(set MEMECOIN_UI_PASSWORD), since it can sell your positions")
@@ -94,6 +95,7 @@ class DashboardServer(ThreadingHTTPServer):
         self.token = secrets.token_urlsafe(24)
         self.share_token = secrets.token_urlsafe(24)
         self.config_dict = config_dict or {}
+        self.token_images = token_images or TokenImages()
         self.bind_host = host
         super().__init__((host, port), DashboardHandler)
         self.port = self.server_address[1]
@@ -121,7 +123,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        if "Cache-Control" not in (extra or {}):
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         for k, v in (extra or {}).items():
@@ -206,6 +209,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send(200, (STATIC_DIR / name).read_bytes(), STATIC_FILES[name])
         elif path == "/api/view":
             self._json(runner.view)
+        elif path == "/api/token-image":
+            # Only logos the agent saw in market data; the page falls back to a letter badge on 404.
+            mint = q.get("mint", [""])[0]
+            agent = getattr(runner, "agent", None)
+            url = (getattr(agent, "images", None) or {}).get(mint) if mint else None
+            got = srv.token_images.get(url) if url else None
+            if got is None:
+                self._error(HTTPStatus.NOT_FOUND, "No image for that token")
+            else:
+                self._send(200, got[0], got[1], {"Cache-Control": "private, max-age=3600",
+                                                  "Content-Security-Policy": "default-src 'none'; sandbox"})
         elif path == "/api/share/view":
             self._json(shared_view(runner.view))
         elif path == "/api/share/equity":
