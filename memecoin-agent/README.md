@@ -438,14 +438,21 @@ The track record above is about groups of coins. Lessons are about **our own tra
    | Validation | the next 25% (`holdout_share`) | one pass/fail test per chosen rule: the trades it matches must **also have lost** (at least 4 of them) |
    | Final | the newest 20% (`final_share`) | **no decision at all**: the rules that passed are only measured there |
 
-   A trade only counts in a period if it **closed** before the next period began; one still open then is left out
-   (its result came too late) and the report says how many. A rule must also match at least 8 learning trades,
+   A trade only counts in a period if it **closed** strictly before the next period's first trade opened; one still
+   open then, or closing at that same moment, is left out (its result can't be shown to have come first) and the
+   report says how many. A rule must also match at least 8 learning trades,
    never more than 40% of them, and be at least 10 points worse than the rest. Nothing is learned before 60 finished
    trades with entry data.
 
+   An all-lanes rule replaces a lane rule only if it also passed and covers the lane rule's whole range with an
+   action at least as strict (skip covers half size); a lane rule with its own threshold or action stays.
+
    Validation filters rules, and several rules share it, so the ones that pass tend to look better there than they
-   are. **The final-period numbers are the estimate to trust**: the report shows them for each rule, and for all the
-   passed rules together.
+   are. The final period is a fairer estimate, but it still comes from the same past trades. **The numbers to trust
+   most are "since switched on"**: once a rule is on, what it does is frozen (renewing it keeps its threshold and
+   action), and the report scores it on trades made after it switched on. For a half-size rule that's the dollars
+   halving saved or cost. For a skip rule it's how the skipped coins did in their first hour (scan log) next to the
+   coins bought meanwhile. There's also a combined line for all the rules that are on.
 
    A rule that passed validation switches on by itself (`lessons.auto_apply`, in paper and live); the final period
    doesn't decide that either. It **skips** matching coins when its learning trades averaged below −15%, and

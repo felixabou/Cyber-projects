@@ -340,3 +340,101 @@ def test_action_comes_from_the_learning_trades_not_the_holdout():
     rules, _ = learn_rules(trips, LessonsConfig())
     chg = [r for r in rules if r.feature == "chg_m5"]
     assert chg and chg[0].action == "half" and chg[0].test_avg < -15  # the held-out -30%+ losses didn't make it skip
+
+
+# -- overlapping rules, the boundary tie, frozen rules scored on new trades -------------------------------------------
+
+def two_lanes(n=160, seed=5):
+    """Two lanes. Low-cap late pumps (5m >= 40%) lose all along; momentum late pumps lose while learning, then win
+    big from validation on. So an all-lanes rule fails validation and only the low-cap rule should survive."""
+    rng = random.Random(seed)
+    trips = []
+    for i in range(n):
+        lane = "lowcap" if i % 2 else "momentum"
+        chase = i % 3 == 0
+        later = i >= n * 0.55
+        if chase and (lane == "lowcap" or not later):
+            pct = rng.uniform(-60, -30)
+        elif chase:
+            pct = rng.uniform(60, 120)
+        else:
+            pct = rng.uniform(-8, 25)
+        entry = {"lane": lane, "chg_m5": str(rng.uniform(40, 80) if chase else rng.uniform(0, 15))}
+        trips.append(trip(pct, ["stop loss" if pct < 0 else "take profit"], entry=entry, hours=i))
+    return trips
+
+
+def test_a_lane_rule_survives_when_the_all_lanes_rule_fails_validation():
+    rules, note = learn_rules(two_lanes(), LessonsConfig())
+    chg = [(r.lane, r.feature) for r in rules if r.feature == "chg_m5"]
+    assert ("lowcap", "chg_m5") in chg and ("*", "chg_m5") not in chg, note
+
+
+def test_covers_needs_the_whole_range_and_an_action_at_least_as_strict():
+    g_half_80 = Rule("chg_m5", ">=", 80, "*", "half")
+    lane_skip_40 = Rule("chg_m5", ">=", 40, "lowcap", "skip")
+    assert not g_half_80.covers(lane_skip_40)  # narrower range and a weaker action: different trades, keep both
+    assert Rule("chg_m5", ">=", 30, "*", "skip").covers(lane_skip_40)
+    assert not Rule("chg_m5", ">=", 30, "*", "half").covers(lane_skip_40)  # wide enough, but only halves
+    assert Rule("chg_m5", ">=", 30, "*", "skip").covers(Rule("chg_m5", ">=", 40, "lowcap", "half"))
+    assert not Rule("chg_m5", ">=", 30, "momentum", "skip").covers(lane_skip_40)  # another lane
+    assert Rule("buy_sell_h1", "<=", 1.2, "*", "skip").covers(Rule("buy_sell_h1", "<=", 1.0, "*", "skip"))
+    assert not Rule("buy_sell_h1", "<=", 1.0, "*", "skip").covers(Rule("buy_sell_h1", "<=", 1.2, "*", "skip"))
+    assert not Rule("chg_m5", "<=", 80, "*", "skip").covers(Rule("chg_m5", ">=", 80, "*", "skip"))
+
+
+def test_an_active_rule_only_blocks_candidates_it_fully_covers(tmp_path):
+    ls = lessons(tmp_path)
+    ls.rules = [Rule("chg_m5", ">=", 80, "*", "half", status="active", activated_at=NOW.isoformat(),
+                     expires_at=(NOW + timedelta(days=9)).isoformat())]
+    ls.candidates = [Rule("chg_m5", ">=", 40, "lowcap", "skip"), Rule("chg_m5", ">=", 90, "*", "half")]
+    ls._update_rules(NOW)
+    on = {r.id for r in ls.rules if r.status == "active"}
+    assert "lowcap:chg_m5>=40" in on and "*:chg_m5>=90" not in on  # the second does nothing the active rule doesn't
+
+
+def test_an_exit_at_the_same_tick_as_the_next_periods_first_entry_is_left_out():
+    trips = history(80)
+    p0 = split(trips, 0.25, 0.2)
+    tie = trips[LEARN_END - 1]
+    tie.closed = p0.validate[0].opened  # exit and entry share a timestamp: can't show which was known first
+    p = split(trips, 0.25, 0.2)
+    assert tie not in p.learn and p.purged_learn == 1
+
+
+def test_a_renewed_rule_keeps_its_action(tmp_path):
+    _rule_files(tmp_path)
+    ls = lessons(tmp_path)
+    ls.relearn(NOW + timedelta(days=4))
+    rule = next(r for r in ls.rules if r.status == "active")
+    rule.action = "half"  # as switched on; the newer data would now say skip
+    ls.relearn(NOW + timedelta(days=19))  # past expiry, still holds up: renewed
+    renewed = next(r for r in ls.rules if r.id == rule.id)
+    assert renewed.status == "active" and renewed.action == "half"
+
+
+def test_frozen_rules_are_scored_on_trades_made_after_they_switched_on(tmp_path):
+    on = NOW + timedelta(hours=10)
+    write_files(tmp_path, [  # before the rule: never counted; after: two matches lost, one other trade won
+        ("OLD", "OLD", -50, "stop loss", {"lane": "momentum", "chg_m5": "60"}, 0),
+        ("A", "A", -40, "stop loss", {"lane": "momentum", "chg_m5": "55"}, 12),
+        ("B", "B", -20, "stop loss", {"lane": "momentum", "chg_m5": "70"}, 13),
+        ("C", "C", 30, "take profit 1", {"lane": "momentum", "chg_m5": "5"}, 14)])
+    half = Rule("chg_m5", ">=", 40, "*", "half", status="active", activated_at=on.isoformat(),
+                expires_at=(on + timedelta(days=14)).isoformat())
+    skip = Rule("buy_sell_h1", "<=", 1.1, "*", "skip", status="active", activated_at=on.isoformat(),
+                expires_at=(on + timedelta(days=14)).isoformat())
+    with (tmp_path / "scans.csv").open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=SCAN_COLS, extrasaction="ignore")
+        w.writeheader()
+        for i, (outcome, ret) in enumerate([(f"skipped: learned rule {skip.id}: x", -30), (f"skipped: learned rule {skip.id}: x", -10),
+                                            ("bought", 12), (f"skipped: learned rule {skip.id}: x", 99)]):
+            t = (on - timedelta(hours=5)) if ret == 99 else (on + timedelta(hours=1 + i))  # the 99 came before
+            w.writerow({"time": t.isoformat(), "mint": f"X{i}", "outcome": outcome, "bought": int(outcome == "bought"),
+                        "ret_1h": ret})
+    ls = lessons(tmp_path)
+    ls.rules = [half, skip]
+    text = "\n".join(ls.report(NOW + timedelta(days=1)))
+    assert "since switched on: 2 trades bought at half size averaged -30.0%; halving saved $12.00 (too few" in text
+    assert "since switched on: 2 skipped coins averaged -20.0% in their first hour vs +12.0% for the 1 coins bought" in text
+    assert "all together: half-size rules: 2 trades, halving saved $12.00; skip rules: 2 coins skipped" in text

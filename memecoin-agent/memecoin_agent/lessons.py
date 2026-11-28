@@ -263,6 +263,14 @@ class Rule:
         lane = "" if self.lane == "*" else f" ({self.lane} lane)"
         return f"{name} {'at least' if self.op == '>=' else 'at most'} {self.threshold:g}{lane}"
 
+    def covers(self, other: "Rule") -> bool:
+        """This rule already does everything `other` does: same feature and direction, its lane (or every lane),
+        a range that contains other's whole range, and an action at least as strict (skip covers half size)."""
+        if (self.feature, self.op) != (other.feature, other.op) or self.lane not in ("*", other.lane):
+            return False
+        wider = self.threshold <= other.threshold if self.op == ">=" else self.threshold >= other.threshold
+        return wider and (self.action == "skip" or other.action == "half")
+
     def matches_row(self, row: dict[str, Any], lane: str) -> bool:
         if self.lane != "*" and lane != self.lane:
             return False
@@ -320,7 +328,9 @@ def split(trips: list[RoundTrip], validation_share: float, final_share: float = 
         if not nxt:
             return trades
         start = nxt[0].opened
-        return [r for r in trades if r.closed is not None and r.closed <= start]
+        # Strictly before: an exit journalled at the same tick as the next period's first entry can't be shown to
+        # have been known first, so it is left out.
+        return [r for r in trades if r.closed is not None and r.closed < start]
 
     kept_learn, kept_validate = before(learn, validate or final), before(validate, final)
     return Periods(kept_learn, kept_validate, final, len(learn) - len(kept_learn), len(validate) - len(kept_validate))
@@ -357,12 +367,12 @@ def learn_rules(trips: list[RoundTrip], cfg: LessonsConfig) -> tuple[list[Rule],
                         key = (lane, feat)
                         if key not in chosen or rule.train_lost < chosen[key].train_lost:
                             chosen[key] = rule
-    for (lane, feat), rule in list(chosen.items()):  # a lane rule the all-lanes rule already covers adds nothing
-        if lane != "*" and ("*", feat) in chosen and chosen[("*", feat)].op == rule.op:
-            del chosen[(lane, feat)]
     tested = sorted(chosen.values(), key=lambda r: r.train_lost)  # most money the learning matches lost first
     in_lane = lambda r, trades: [t for t in trades if r.lane == "*" or t.entry.get("lane") == r.lane]  # noqa: E731
     passed = [r for r in tested if _holdout(r, in_lane(r, p.validate), cfg)]
+    # A lane rule adds nothing only when a rule that also PASSED covers its whole range with an action at least as
+    # strict; a rule with a different threshold or action, or whose global counterpart failed, stays.
+    passed = [r for r in passed if not any(o is not r and o.lane == "*" and r.lane != "*" and o.covers(r) for o in passed)]
     for r in passed if p.final else []:  # the final period: measured, never used to decide anything
         _final(r, in_lane(r, p.final))
     left = []
@@ -644,7 +654,8 @@ class Lessons:
                 log.warning("Lesson retired: %s (%s)", r.describe(), why)
             elif (_parse(r.expires_at) or now) <= now:
                 if r.id in valid:  # still holds up on the newer data: another period
-                    fresh = valid[r.id]
+                    fresh = valid[r.id]  # same feature, direction, threshold and lane (the id)
+                    fresh.action = r.action  # frozen while on: renewal refreshes the numbers, not what the rule does
                     fresh.status, fresh.activated_at = "active", r.activated_at
                     fresh.expires_at = _iso(now + timedelta(days=self.cfg.expiry_days))
                     self.rules[self.rules.index(r)] = fresh
@@ -657,9 +668,8 @@ class Lessons:
         for c in self.candidates:
             if len(active) >= self.cfg.max_active:
                 break
-            # One rule per feature and lane, and an all-lanes rule covers that feature's lane rules.
-            if c.id in retired or any(a.feature == c.feature and (a.lane == c.lane or "*" in (a.lane, c.lane))
-                                      for a in active):
+            # Nothing an active rule already does: same rule, or one it fully covers (range and action).
+            if c.id in retired or any(a.id == c.id or a.covers(c) for a in active):
                 continue
             c.status, c.activated_at = "active", _iso(now)
             c.expires_at = _iso(now + timedelta(days=self.cfg.expiry_days))
@@ -696,19 +706,92 @@ class Lessons:
         out.append("")
         active = [r for r in self.rules if r.status == "active"]
         out.append(f"Learned rules: {len(active)} on" + ("" if self.cfg.auto_apply else " (auto_apply is off: shown only)"))
+        scans = self._scan_rows()
         for r in active:
             out.append(f"  ON  {'skip' if r.action == 'skip' else 'half size'}: {r.describe()} until "
                        f"{(r.expires_at or '')[:10]}; {r.stats_text()}")
+            out.append(f"      since switched on: {self._since_on(r, trips, scans)}")
+        if active:
+            out.append(f"  Since switched on, all together: {self._since_on_all(active, trips, scans)}")
         for r in [r for r in self.rules if r.status == "retired"][-5:]:
             out.append(f"  OFF {r.describe()}: {r.retired_why}")
         waiting = [c for c in self.candidates if c.id not in {r.id for r in self.rules}]
         for c in waiting[:3]:
             out.append(f"  passed, not on (max {self.cfg.max_active} on): {c.describe()}; {c.stats_text()}")
         out.append(f"  {self.note or 'not learned yet'}")
-        out.append("Each rule is chosen on the oldest trades, must pass once on the next ones (validation), and is then "
-                   "measured on the newest trades, which no decision used: trust the final-period numbers most. Each "
-                   "rule expires unless it keeps holding up. Lessons only skip or shrink buys.")
+        out.append("Each rule is chosen on the oldest trades and must pass once on the next ones (validation), which "
+                   "screens rules and flatters the ones it keeps. The final period and, best of all, the 'since "
+                   "switched on' numbers (a frozen rule on trades made after it switched on) measure what it really "
+                   "does. Each rule expires unless it keeps holding up. Lessons only skip or shrink buys.")
         return out
+
+    # -- scoring rules on trades made after they switched on (frozen rules, new data) ---------------------------
+    def _scan_rows(self) -> list[dict]:
+        if self.scan_log is None:
+            return []
+        from .scanlog import load_rows
+
+        return load_rows(self.scan_log)
+
+    @staticmethod
+    def _after(rows: list[dict], since: datetime) -> list[dict]:
+        out = []
+        for row in rows:
+            t = _parse(row.get("time"))
+            if t is not None and t.tzinfo is None:
+                t = t.replace(tzinfo=timezone.utc)
+            if t is not None and t >= since:
+                out.append(row)
+        return out
+
+    def _since_on(self, rule: Rule, trips: list[RoundTrip], scans: list[dict]) -> str:
+        """A frozen rule scored on what happened after it switched on, which no learning used."""
+        since = _parse(rule.activated_at)
+        if since is None:
+            return "not measured"
+        if rule.action == "half":
+            hit = [t for t in trips if t.closed is not None and t.opened >= since and t.entry
+                   and rule.matches_row(t.entry, t.entry.get("lane") or "")]
+            if not hit:
+                return "no matching trades yet"
+            effect = -sum(t.pnl for t in hit)  # bought at half size: the full-size result would have been twice this
+            return (f"{len(hit)} trades bought at half size averaged {_mean([t.pct for t in hit]):+.1f}%; halving "
+                    f"{'saved' if effect >= 0 else 'cost'} ${abs(effect):,.2f}" + (" (too few to say much)" if len(hit) < 5 else ""))
+        marker = f"learned rule {rule.id}:"
+        rows = self._after(scans, since)
+        skipped = [v for v in (_f(r.get("ret_1h")) for r in rows if marker in (r.get("outcome") or "")) if v is not None]
+        bought = [v for v in (_f(r.get("ret_1h")) for r in rows if r.get("bought") == "1") if v is not None]
+        if not skipped:
+            return "no skipped coin measured yet (each needs an hour in the scan log)"
+        return (f"{len(skipped)} skipped coins averaged {_mean(skipped):+.1f}% in their first hour vs "
+                f"{_mean(bought):+.1f}% for the {len(bought)} coins bought meanwhile"
+                + (" (too few to say much)" if len(skipped) < 10 else ""))
+
+    def _since_on_all(self, rules: list[Rule], trips: list[RoundTrip], scans: list[dict]) -> str:
+        """The active rules' combined effect since the first of them switched on, each trade or coin counted once."""
+        starts = [t for t in (_parse(r.activated_at) for r in rules) if t is not None]
+        if not starts:
+            return "not measured"
+        since = min(starts)
+        halves = [r for r in rules if r.action == "half"]
+        skips = [r for r in rules if r.action == "skip"]
+        parts = []
+        if halves:
+            hit = [t for t in trips if t.closed is not None and t.opened >= since and t.entry and any(
+                (_parse(r.activated_at) or since) <= t.opened and r.matches_row(t.entry, t.entry.get("lane") or "")
+                for r in halves)]
+            effect = -sum(t.pnl for t in hit)
+            parts.append(f"half-size rules: {len(hit)} trades, halving {'saved' if effect >= 0 else 'cost'} "
+                         f"${abs(effect):,.2f}")
+        if skips:
+            markers = [f"learned rule {r.id}:" for r in skips]
+            rows = self._after(scans, since)
+            skipped = [v for v in (_f(r.get("ret_1h")) for r in rows
+                                   if any(m in (r.get("outcome") or "") for m in markers)) if v is not None]
+            bought = [v for v in (_f(r.get("ret_1h")) for r in rows if r.get("bought") == "1") if v is not None]
+            parts.append(f"skip rules: {len(skipped)} coins skipped, {_mean(skipped):+.1f}% first hour vs "
+                         f"{_mean(bought):+.1f}% for coins bought" if skipped else "skip rules: nothing measured yet")
+        return "; ".join(parts)
 
     def _weekly(self, now: datetime) -> None:
         if not self.cfg.weekly_post or self.poster is None:
