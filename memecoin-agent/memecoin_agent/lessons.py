@@ -249,10 +249,11 @@ class Rule:
     final_avg: float = 0.0
     final_rest: float = 0.0
     final_lost: float = 0.0
-    status: str = "candidate"  # candidate / active / retired
+    status: str = "candidate"  # candidate / active / observing / retired
     activated_at: str | None = None
     expires_at: str | None = None
     retired_why: str = ""
+    evaluated_at: str | None = None
 
     @property
     def id(self) -> str:
@@ -475,7 +476,7 @@ class Lessons:
         # What lessons actually did, recorded when it happened, and the hour after: {"kind": "skip" / "buy", "rules":
         # rule ids applied (a buy's halving rules; empty = full size), "mint", "symbol", "at", "price" (at the decision),
         # "full_usd" / "actual_usd" (a buy), "ret_1h" (price an hour after the decision vs then; None until measured),
-        # "gone" (no price an hour later)}. The "since switched on" report and rule retirement read only these.
+        # "observed_at" (quote time) or "missed_1h" (window expired)}. The "since switched on" report and rule retirement read only these.
         self.decisions: list[dict[str, Any]] = []
         self.last_learn: str | None = None
         self.last_post: str | None = None
@@ -502,6 +503,12 @@ class Lessons:
         self.watched = dict(d.get("watched") or {})
         self.handled = set(d.get("handled") or [])
         self.decisions = [x for x in d.get("decisions") or [] if isinstance(x, dict)]
+        for decision in self.decisions:
+            # Old observations have no verifiable quote time. Preserve their values for audit.
+            decision.pop("gone", None)
+            if decision.get("ret_1h") is not None and not decision.get("observed_at"):
+                decision["unverified_ret_1h"] = decision["ret_1h"]
+                decision["ret_1h"] = None
         self.last_learn, self.last_post = d.get("last_learn"), d.get("last_post")
 
     def save(self) -> None:
@@ -547,7 +554,7 @@ class Lessons:
         if now is not None:
             self.decisions.append({"kind": "buy", "rules": list(rules), "mint": snap.mint, "symbol": snap.symbol,
                                    "chain": snap.chain, "at": _iso(now), "price": price or snap.price_usd,
-                                   "full_usd": full_usd, "actual_usd": actual_usd, "ret_1h": None, "gone": False})
+                                   "full_usd": full_usd, "actual_usd": actual_usd, "ret_1h": None})
         try:
             who = self._deployer_of(snap)
         except Exception as exc:
@@ -618,7 +625,11 @@ class Lessons:
             return None, 1.0, ""
         factor, halves = 1.0, []
         for r in self.rules:
-            if r.status != "active" or not r.matches(snap, lane, score, now):
+            if r.status == "observing" and r.matches(snap, lane, score, now):
+                self._record_skip(r, snap, now, kind="shadow")
+        for r in self.rules:
+            expiry = _parse(r.expires_at)
+            if r.status != "active" or (expiry and now >= expiry) or not r.matches(snap, lane, score, now):
                 continue
             if r.action == "skip":
                 self._record_skip(r, snap, now)
@@ -626,7 +637,7 @@ class Lessons:
             factor, halves = 0.5, halves + [r.id]
         return None, factor, ("learned_half " + ", ".join(halves)) if halves else ""
 
-    def _record_skip(self, rule: Rule, snap: TokenSnapshot, now: datetime) -> None:
+    def _record_skip(self, rule: Rule, snap: TokenSnapshot, now: datetime, kind: str = "skip") -> None:
         """The moment a rule skipped a coin, and its price then. The same coin skipped by the same rule again on later
         scans (within a day) is the same decision, not a new one."""
         cut = now - timedelta(days=1)
@@ -634,28 +645,50 @@ class Lessons:
             at = _parse(d.get("at"))
             if at is not None and at < cut:
                 break
-            if d.get("kind") == "skip" and d.get("mint") == snap.mint and rule.id in d.get("rules", []):
+            if (d.get("kind") == kind and d.get("mint") == snap.mint and d.get("chain") == snap.chain
+                    and rule.id in d.get("rules", [])):
                 return
-        self.decisions.append({"kind": "skip", "rules": [rule.id], "mint": snap.mint, "symbol": snap.symbol,
-                               "chain": snap.chain, "at": _iso(now), "price": snap.price_usd, "ret_1h": None,
-                               "gone": False})
+        self.decisions.append({"kind": kind, "rules": [rule.id], "mint": snap.mint, "symbol": snap.symbol,
+                               "chain": snap.chain, "at": _iso(now), "price": snap.price_usd, "ret_1h": None})
         self.save()
 
-    def follow(self, now: datetime, fetch: Callable[[list[str]], dict[str, TokenSnapshot]], limit: int = 50) -> int:
-        """Price each recorded decision an hour after it was made: the return from the decision's own price."""
-        due = [d for d in self.decisions if d.get("ret_1h") is None and not d.get("gone")
-               and (_parse(d.get("at")) or now) + timedelta(hours=1) <= now][:limit]
-        if not due:
-            return 0
-        snaps = fetch(list(dict.fromkeys(d["mint"] for d in due)))
-        for d in due:
-            s, p0 = snaps.get(d["mint"]), float(d.get("price") or 0)
-            if s is not None and s.price_usd > 0 and p0 > 0:
-                d["ret_1h"] = round((s.price_usd / p0 - 1) * 100, 2)
-            else:
-                d["gone"] = True  # no price an hour later: pool gone or delisted (counted, never averaged)
-        self.save()
-        return len(due)
+    def follow(self, now: datetime, fetch: Callable[[str, list[str]], dict[str, TokenSnapshot]], limit: int = 50) -> int:
+        """Sample a current quote between 60 and 65 minutes after the decision."""
+        due = []
+        changed = False
+        window = timedelta(minutes=5)
+        for d in self.decisions:
+            if d.get("ret_1h") is not None or d.get("missed_1h"):
+                continue
+            at = _parse(d.get("at"))
+            if at is None:
+                continue
+            target = at + timedelta(hours=1)
+            if now > target + window:
+                d["missed_1h"] = True
+                changed = True
+            elif now >= target:
+                due.append((d, target))
+
+        # Missing quotes must not monopolize a limited batch.
+        due.sort(key=lambda item: item[0].get("last_attempt_at", ""))
+        batch = due[:limit]
+        groups: dict[str, list[tuple[dict[str, Any], datetime]]] = {}
+        for d, target in batch:
+            groups.setdefault(d.get("chain") or "solana", []).append((d, target))
+        for chain, group in groups.items():
+            snaps = fetch(chain, list(dict.fromkeys(d["mint"] for d, _ in group)))
+            for d, target in group:
+                d["last_attempt_at"] = _iso(now)
+                snap = snaps.get(d["mint"])
+                price = _f(d.get("price"))
+                if (snap and price and price > 0 and snap.price_usd > 0
+                        and target <= snap.fetched_at <= target + window):
+                    d["observed_at"] = _iso(snap.fetched_at)
+                    d["ret_1h"] = round((snap.price_usd / price - 1) * 100, 2)
+        if batch or changed:
+            self.save()
+        return len(batch)
 
     # learning
     def tick(self, now: datetime) -> None:
@@ -673,7 +706,7 @@ class Lessons:
         self._prune(now)
         if self.cfg.learn_rules:
             self.candidates, self.note = learn_rules(trips, self.cfg)
-            self._update_rules(now)
+            self._update_rules(now, trips)
         self.last_learn = _iso(now)
         self.save()
 
@@ -689,7 +722,7 @@ class Lessons:
                 self.remember(rt.mint, rt.symbol, why, now, info.get("links"), info.get("deployer"))
             self.watched.pop(rt.mint, None)
 
-    def _update_rules(self, now: datetime) -> None:
+    def _update_rules(self, now: datetime, trips: list[RoundTrip]) -> None:
         valid = {r.id: r for r in self.candidates}
         for r in self.rules:
             if r.status != "active":
@@ -698,10 +731,15 @@ class Lessons:
                 r.status, r.retired_why = "retired", why
                 log.warning("Lesson retired: %s (%s)", r.describe(), why)
             elif (_parse(r.expires_at) or now) <= now:
-                if r.id in valid:  # still holds up on the newer data: another period
+                count, helpful = self._renewal_evidence(r, trips)
+                if count < self.cfg.min_matched_test:
+                    r.status = "observing"
+                    r.retired_why = f"expired with {count} fresh measured outcomes; tracking hypothetical matches only"
+                elif helpful and r.id in valid:
                     fresh = valid[r.id]  # same feature, direction, threshold and lane (the id)
                     fresh.action = r.action  # frozen while on: renewal refreshes the numbers, not what the rule does
                     fresh.status, fresh.activated_at = "active", r.activated_at
+                    fresh.evaluated_at = _iso(now)
                     fresh.expires_at = _iso(now + timedelta(days=self.cfg.expiry_days))
                     self.rules[self.rules.index(r)] = fresh
                 else:
@@ -709,19 +747,33 @@ class Lessons:
         if not self.cfg.auto_apply:
             return
         active = [r for r in self.rules if r.status == "active"]
-        retired = {r.id for r in self.rules if r.status == "retired"}
+        inactive = {r.id for r in self.rules if r.status != "active"}
         for c in self.candidates:
             if len(active) >= self.cfg.max_active:
                 break
             # Nothing an active rule already does: same rule, or one it fully covers (range and action).
-            if c.id in retired or any(a.id == c.id or a.covers(c) for a in active):
+            if c.id in inactive or any(a.id == c.id or a.covers(c) for a in active):
                 continue
             c.status, c.activated_at = "active", _iso(now)
+            c.evaluated_at = _iso(now)
             c.expires_at = _iso(now + timedelta(days=self.cfg.expiry_days))
             self.rules.append(c)
             active.append(c)
             log.warning("Lesson learned, rule on: %s -> %s (%s)", c.describe(),
                         "skip" if c.action == "skip" else "half size", c.stats_text())
+
+    def _renewal_evidence(self, rule: Rule, trips: list[RoundTrip]) -> tuple[int, bool]:
+        # Older state did not record the last renewal. Start a fresh observation period conservatively.
+        cutoff = _parse(rule.evaluated_at)
+        if cutoff is None:
+            return 0, False
+        kind = "skip" if rule.action == "skip" else "buy"
+        fresh = [d for d in self._decided(kind, [rule]) if _parse(d["at"]) >= cutoff]
+        if kind == "skip":
+            returns = [d["ret_1h"] for d in fresh if d.get("observed_at") and d.get("ret_1h") is not None]
+            return len(returns), bool(returns and _mean(returns) < 0)
+        count, saved, _ = self._halving(fresh, trips)
+        return count, saved > 0
 
     def _retire_reason(self, rule: Rule) -> str | None:
         """A skip rule whose skipped coins did fine in the hour after it skipped them is retired."""
@@ -753,6 +805,10 @@ class Lessons:
             out.append(f"      since switched on: {self._since_on(r, trips)}")
         if active:
             out.append(f"  Since switched on, all together: {self._since_on_all(active, trips)}")
+        for r in [r for r in self.rules if r.status == "observing"]:
+            observed = [d["ret_1h"] for d in self._decided("shadow", [r]) if d.get("ret_1h") is not None]
+            out.append(f"  OBSERVING {r.describe()}: {len(observed)} hypothetical matches measured"
+                       + (f", average one-hour return {_mean(observed):+.1f}%" if observed else ""))
         for r in [r for r in self.rules if r.status == "retired"][-5:]:
             out.append(f"  OFF {r.describe()}: {r.retired_why}")
         waiting = [c for c in self.candidates if c.id not in {r.id for r in self.rules}]
@@ -782,7 +838,7 @@ class Lessons:
     def _trip_for(d: dict[str, Any], trips: list[RoundTrip]) -> RoundTrip | None:
         at = _parse(d.get("at"))
         for t in trips:
-            if t.mint == d.get("mint") and at is not None and abs((t.opened - at).total_seconds()) < 120:
+            if t.mint == d.get("mint") and t.opened == at:
                 return t
         return None
 
@@ -816,14 +872,14 @@ class Lessons:
                     f"{'saved' if saved >= 0 else 'cost'} ${abs(saved):,.2f}" + (" (too few to say much)" if n < 5 else ""))
         skips = self._decided("skip", [rule])
         rets = [d["ret_1h"] for d in skips if d.get("ret_1h") is not None]
-        gone = sum(1 for d in skips if d.get("gone"))
+        missed = sum(1 for d in skips if d.get("missed_1h"))
         if not rets:
             return ("no skipped coin measured yet (each is priced an hour after the skip)"
-                    + (f"; {gone} had no price an hour later" if gone else ""))
+                    + (f"; {missed} missed the one-hour quote window" if missed else ""))
         bought = self._bought_since(since)
         return (f"{len(rets)} skipped coins averaged {_mean(rets):+.1f}% in the hour after the skip vs "
                 f"{_mean(bought):+.1f}% for the {len(bought)} coins bought meanwhile (an hour after each buy)"
-                + (f"; {gone} had no price an hour later" if gone else "")
+                + (f"; {missed} missed the one-hour quote window" if missed else "")
                 + (" (too few to say much)" if len(rets) < 10 else ""))
 
     def _since_on_all(self, rules: list[Rule], trips: list[RoundTrip]) -> str:

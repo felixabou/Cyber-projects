@@ -457,13 +457,18 @@ The track record above is about groups of coins. Lessons are about **our own tra
    trade bought at full size, for example while `auto_apply` is off, is never credited). For a skip rule it shows
    the skipped coins' return in the hour after the skip, from the skip's own price, next to the coins bought
    meanwhile, measured the same way an hour after each buy. A coin skipped again on later scans counts once, and a
-   coin with no price an hour later is counted but not averaged. A combined line covers all the rules that are on,
+   coin without a quote fetched 60 to 65 minutes after the decision is counted as missed. Missing quotes are retried
+   during that window. Earlier records without a quote timestamp are excluded from hourly averages. A combined line covers all the rules that are on,
    each trade or coin counted once. Retiring a skip rule uses the same records.
 
    A rule that passed validation switches on by itself (`lessons.auto_apply`, in paper and live); the final period
    doesn't decide that either. It **skips** matching coins when its learning trades averaged below −15%, and
    **halves** their size otherwise. At most 3 rules are on at a time. Each
-   expires after 14 days and is renewed only if it still holds up on the newer trades. A skip rule is retired early
+   expires after 14 days. Renewal requires another validation pass and at least `min_matched_test` newly measured
+   decisions since activation or the last renewal (four by default). Skipped coins must have lost value on average
+   over the next hour, or halving must have saved money on closed trades. With too few outcomes, the rule switches
+   to observation only. Its hypothetical matches appear separately in the report and never change order sizes.
+   Existing rules without a saved evaluation cutoff also switch to observation at expiry. A skip rule is retired early
    when the coins it skipped (followed in the scan log) averaged +5% or better in their first hour.
 
 Several rules share the validation test (the report says how many), so one can pass by luck. That's why every rule has an expiry, a
