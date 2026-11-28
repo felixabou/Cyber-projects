@@ -193,6 +193,14 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-sp
 td.nowrap { white-space: nowrap; }
 .token { display: flex; flex-direction: column; }
 .token-symbol { font-weight: 600; }
+.token-open { border: 0; padding: 0; background: none; color: var(--series-1); font: inherit; font-weight: 600; cursor: pointer; }
+.token-open:hover { text-decoration: underline; }
+#terminal { box-sizing: border-box; width: min(1050px, 96vw); max-height: 92vh; overflow: auto; padding: 20px;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--page); color: var(--text); }
+#terminal::backdrop { background: rgba(0, 0, 0, .6); }
+#terminal-contract { overflow-wrap: anywhere; font-family: var(--mono); margin: 8px 0 16px; }
+#terminal-chart iframe { width: 100%; height: clamp(260px, 45vh, 550px); border: 0; }
+#terminal-actions { margin-top: 12px; }
 .token-mint { font-family: var(--mono); font-size: 11px; color: var(--muted); }
 .token a { text-decoration: none; }
 .token a:hover { text-decoration: underline; }

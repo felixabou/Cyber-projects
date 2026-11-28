@@ -130,10 +130,12 @@ function safeUrl(u) {
 function shortMint(m) {
   return m && m.length > 12 ? `${m.slice(0, 4)}…${m.slice(-4)}` : m || "";
 }
-function tokenCell(symbol, mint, url) {
+function tokenCell(symbol, mint, url, position = null) {
   const link = safeUrl(url);
   return h("div", { class: "token" },
-    link ? h("a", { href: link, target: "_blank", rel: "noopener noreferrer", class: "token-symbol", text: symbol || "?" })
+    position ? h("button", { type: "button", class: "token-open", text: symbol || "?",
+      title: "Open chart and position", onclick: () => openTerminal(position) })
+    : link ? h("a", { href: link, target: "_blank", rel: "noopener noreferrer", class: "token-symbol", text: symbol || "?" })
       : h("span", { class: "token-symbol", text: symbol || "?" }),
     h("span", { class: "token-mint", title: mint, text: shortMint(mint) }));
 }
@@ -528,7 +530,7 @@ function renderOverview(v) {
   const free = v.positions.length - v.risk.open_positions;  // dust, runners, long-term and manual don't take a slot
   $("#positions-count").textContent = `${v.risk.open_positions} / ${v.risk.max_open_positions}${free ? ` + ${free} outside the limit` : ""}`;
   replace($("#positions"), table([
-    { label: "Token", render: (p) => h("div", { class: "token-row" }, tokenCell(p.symbol, p.mint, p.url), positionPills(p)) },
+    { label: "Token", render: (p) => h("div", { class: "token-row" }, tokenCell(p.symbol, p.mint, p.url, p), positionPills(p)) },
     { label: "Value", num: true, render: (p) => usd(p.value_usd) },
     { label: "PnL", num: true, render: (p) => delta(p.pnl_pct, pct(p.pnl_pct)) },
     { label: "Peak", num: true, render: (p) => pct(p.peak_pct) },
@@ -671,7 +673,8 @@ function tradesTable(trades, full) {
   const cols = [
     { label: "Time", cls: "nowrap", render: (t) => timeLabel(t.time, true) },
     { label: "Side", render: (t) => h("span", { class: `side side-${t.side}`, text: t.side.toUpperCase() }) },
-    { label: "Token", render: (t) => tokenCell(t.symbol, t.mint, null) },
+    { label: "Token", render: (t) => tokenCell(t.symbol, t.mint, null,
+      state.view.positions.find(p => p.mint === t.mint && Date.parse(p.opened_at) <= Date.parse(t.time))) },
     { label: "Amount", num: true, render: (t) => usd(t.usd_value) },
     { label: "Price", num: true, render: (t) => price(t.price_usd) },
     { label: "Realized", num: true, render: (t) => (t.side === "sell" ? delta(t.realized_pnl_usd, usd(t.realized_pnl_usd, { sign: true })) : "") },
@@ -752,6 +755,7 @@ function verdict(c) {
 const trade = { results: [], picked: null, searching: false };
 
 function renderTrade(v) {
+  $("#buy-position").hidden = !pickedPosition(v);
   $("#trade-cash").textContent = `${usd(v.cash)} paper cash`;
   const off = !v.manual_trading;
   $("#lookup-go").disabled = off;
@@ -762,6 +766,10 @@ function renderTrade(v) {
   $("#buy-managed-note").textContent = $("#buy-managed").checked
     ? `On: the agent's exits apply (initials and half the profit out at +${v.exits.secure_at_pct}%, the rest runs; stop at −${v.exits.hard_stop_pct}%).`
     : "Off: the agent never sells it; you sell from Open positions or Telegram.";
+}
+
+function pickedPosition(v) {
+  return trade.picked && v.positions.find(p => p.chain === trade.picked.chain && sameAddress(p.mint, trade.picked.mint));
 }
 
 function renderLookup() {
@@ -792,6 +800,7 @@ async function lookup(q) {
 
 function pickToken(t) {
   trade.picked = t;
+  $("#buy-position").hidden = !pickedPosition(state.view);
   $("#buy-card").hidden = false;
   $("#buy-title").textContent = `Buy ${t.symbol} on ${CHAIN_LABELS[t.chain] || t.chain}`;
   const link = $("#buy-link");
@@ -1092,6 +1101,93 @@ function render() {
   else if (state.tab === "backtest") renderRecorder(v);
 }
 
+let terminal = null;
+
+function openTerminal(p) {
+  const dialog = $("#terminal");
+  const pair = p.url && p.pair_address ? encodeURIComponent(p.chain) + "/" + encodeURIComponent(p.pair_address) : null;
+  const dex = $("#terminal-dex");
+  const view = { mint: p.mint, chain: p.chain, pairAddress: p.pair_address, opened: p.opened_at,
+    pair, quote: null, received: 0, timer: null, controller: null };
+  terminal = view;
+  $("#terminal-title").textContent = p.symbol + " · Position";
+  $("#terminal-contract").textContent = p.chain + " · " + p.mint;
+  dex.hidden = !pair;
+  if (pair) dex.href = "https://dexscreener.com/" + pair;
+  else dex.removeAttribute("href");
+  replace($("#terminal-chart"), pair ? h("iframe", { title: p.symbol + " market chart",
+    src: dex.href + "?embed=1&chartOnly=1", referrerpolicy: "no-referrer" })
+    : "No market chart is available for this position.");
+  dialog.showModal();
+  renderTerminal();
+  if (pair) pollTerminalQuote(view);
+}
+
+function sameAddress(a, b) {
+  return a === b || (typeof a === "string" && typeof b === "string" && /^0x[0-9a-f]+$/i.test(a)
+    && a.toLowerCase() === b.toLowerCase());
+}
+
+async function pollTerminalQuote(view) {
+  if (terminal !== view) return;
+  let delay = 5000;
+  if (!document.hidden) {
+    view.controller = new AbortController();
+    const timeout = setTimeout(() => view.controller.abort(), 5000);
+    try {
+      const res = await fetch("https://api.dexscreener.com/latest/dex/pairs/" + view.pair,
+        { signal: view.controller.signal, credentials: "omit", referrerPolicy: "no-referrer" });
+      if (res.status === 429) delay = 60000;
+      if (!res.ok) throw new Error("Quote unavailable");
+      const data = await res.json();
+      const pool = (data.pairs || []).find(row => row.chainId === view.chain &&
+        sameAddress(row.pairAddress, view.pairAddress) && sameAddress(row.baseToken?.address, view.mint));
+      const quote = Number(pool?.priceUsd);
+      if (!Number.isFinite(quote) || quote <= 0) throw new Error("No matching price");
+      view.quote = quote;
+      view.received = Date.now();
+    } catch {
+      view.quote = null;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  if (terminal !== view) return;
+  renderTerminal();
+  view.timer = setTimeout(() => pollTerminalQuote(view), delay);
+}
+
+function renderTerminal() {
+  if (!terminal || !$("#terminal").open) return;
+  const p = state.view.positions.find(p => p.mint === terminal.mint && p.chain === terminal.chain &&
+    p.opened_at === terminal.opened);
+  if (!p) {
+    replace($("#terminal-metrics"), "This position is closed.");
+    replace($("#terminal-actions"));
+    $("#terminal-source").textContent = "";
+    return;
+  }
+  const fresh = terminal.quote !== null && Date.now() - terminal.received < 15000;
+  const mark = fresh ? terminal.quote : p.price_usd;
+  const value = p.token_amount * mark;
+  const unrealized = value - p.cost_basis_usd;
+  const realized = p.proceeds_usd - (p.initial_cost_usd - p.cost_basis_usd);
+  const total = unrealized + realized;
+  if (terminal.actionPosition !== p) {
+    terminal.actionPosition = p;
+    replace($("#terminal-actions"), positionActions(p));
+  }
+  replace($("#terminal-metrics"),
+    tile("Position", usd(value), num(p.token_amount, 4) + " " + p.symbol),
+    tile("Price", price(mark), "Entry " + price(p.entry_price_usd)),
+    tile("Unrealized P&L", delta(unrealized, usd(unrealized, { sign: true })), "Remaining cost " + usd(p.cost_basis_usd)),
+    tile("Total P&L", delta(total, usd(total, { sign: true })), "Realized " + usd(realized, { sign: true })
+      + (p.initial_cost_usd > 0 ? " · Return " + pct(100 * total / p.initial_cost_usd) : "")));
+  $("#terminal-source").textContent = fresh
+    ? "DexScreener quote received " + new Date(terminal.received).toLocaleTimeString() + " · Estimated before exit costs"
+    : "Agent valuation · Estimated before exit costs";
+}
+
 async function pollView() {
   try {
     state.view = await api("/api/view");
@@ -1104,6 +1200,7 @@ async function pollView() {
     return;
   }
   render();
+  renderTerminal();
   if (state.view.backtest_status === "running" || (state.backtest && state.backtest.status === "running")) pollBacktest();
 }
 
@@ -1136,6 +1233,17 @@ function applyTheme(t) {
 }
 
 function init() {
+  $("#buy-position").addEventListener("click", () => {
+    const p = pickedPosition(state.view);
+    if (p) openTerminal(p);
+  });
+  $("#terminal").addEventListener("close", () => {
+    if (!terminal) return;
+    clearTimeout(terminal.timer);
+    terminal.controller?.abort();
+    terminal = null;
+    replace($("#terminal-chart"));
+  });
   applyTheme(store("theme"));
   $("#btn-theme").addEventListener("click", () => {
     const order = [null, "light", "dark"];
