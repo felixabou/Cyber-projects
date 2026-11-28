@@ -252,8 +252,20 @@
 
     <!-- Settings -->
     <section id="tab-settings" class="tab-panel" role="tabpanel" hidden>
-      <p class="hint">Settings are read-only here. Edit your <code>config.yaml</code> and restart the agent to change them; use the Backtest tab's overrides to try values first.</p>
-      <div id="settings" class="settings-grid"></div>
+      <header class="settings-header">
+        <h1>Settings</h1>
+        <p class="hint">View the active configuration. To change a value, edit <code>config.yaml</code> and restart the agent.</p>
+      </header>
+      <div class="settings-tools">
+        <label class="field">Search settings
+          <input id="settings-search" type="search" placeholder="Try stop loss or max_position_usd" autocomplete="off">
+        </label>
+        <label class="field">Category
+          <select id="settings-category"><option value="">All categories</option></select>
+        </label>
+      </div>
+      <div id="settings-status" class="hint" role="status">Loading settings…</div>
+      <div id="settings"></div>
     </section>
   </main>
   </div>

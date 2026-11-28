@@ -1145,28 +1145,95 @@ function renderBacktest() {
 }
 
 // ---------------------------------------------------------------- settings
+const settingsGroups = {
+  "Trading & risk": ["risk", "exits", "execution", "filters", "regime"],
+  "Strategies": ["copy", "longterm", "sniper", "lowcap", "narrative", "unchecked"],
+  "Discovery & research": ["discovery", "feeds", "watch", "launch", "classify", "kols", "memeos"],
+  "Safety & providers": ["authenticity", "honeypot", "larpcheck", "gmgn", "jupiter"],
+  "Learning & reporting": ["lessons", "learning", "recorder", "export", "caller", "telegram"],
+  "Agent": ["agent"],
+};
+
+const sectionNames = {
+  exits: "Exit rules", risk: "Risk limits", filters: "Entry filters", longterm: "Long-term holds",
+  lowcap: "Low-cap tokens", kols: "KOL tracking", gmgn: "GMGN", larpcheck: "LarpCheck",
+  memeos: "Meme OS", copy: "Copy trading", regime: "Market regime", caller: "Call alerts",
+};
+
+function settingLabel(key) {
+  const words = key.replaceAll("_", " ").replace(/\b(usd|rpc|api|pnl)\b/gi, s => s.toUpperCase());
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+function settingValue(value) {
+  if (value === null) return "—";
+  if (typeof value === "boolean") return value ? "On" : "Off";
+  if (Array.isArray(value)) return value.map(settingValue).join("\n") || "None";
+  if (typeof value === "object") {
+    return Object.entries(value).map(([key, v]) => key + ": " + settingValue(v)).join("\n") || "None";
+  }
+  return String(value);
+}
+
+function buildSettings(cfg) {
+  const search = $("#settings-search"), category = $("#settings-category");
+  const groups = new Map();
+  const known = new Set(Object.values(settingsGroups).flat());
+  const sections = Object.keys(cfg).filter(key => cfg[key] && typeof cfg[key] === "object");
+  for (const [group, keys] of Object.entries({...settingsGroups, Other: sections.filter(k => !known.has(k))})) {
+    const present = keys.filter(k => sections.includes(k));
+    if (present.length) groups.set(group, present);
+  }
+  category.replaceChildren(h("option", {value: "", text: "All categories"}),
+    ...Array.from(groups.keys(), name => h("option", {value: name, text: name})));
+
+  const normalize = text => text.toLowerCase().replace(/[_ .-]+/g, " ").trim();
+  function render() {
+    const words = normalize(search.value).split(" ").filter(Boolean);
+    const panels = [];
+    let matches = 0;
+    for (const [group, keys] of groups) {
+      if (category.value && category.value !== group) continue;
+      const cards = [];
+      for (const key of keys) {
+        const title = sectionNames[key] || settingLabel(key);
+        const rows = Object.entries(cfg[key]).filter(([field]) => {
+          const haystack = normalize([group, key, title, field].join(" "));
+          return words.every(word => haystack.includes(word));
+        });
+        if (!rows.length && words.length) continue;
+        matches += rows.length;
+        cards.push(h("details", {class: "settings-section", open: words.length > 0},
+          h("summary", {}, h("span", {text: title}), h("small", {text: rows.length + (rows.length === 1 ? " setting" : " settings")})),
+          h("dl", {}, rows.map(([field, value]) => h("div", {class: "setting-row"},
+            h("dt", {}, h("span", {text: settingLabel(field)}), h("code", {text: key + "." + field})),
+            h("dd", {text: settingValue(value)}))))));
+      }
+      if (cards.length) panels.push(h("section", {class: "settings-group"}, h("h2", {text: group}), cards));
+    }
+    $("#settings").replaceChildren(...panels);
+    $("#settings-status").textContent = matches ? matches + (matches === 1 ? " setting" : " settings") :
+      "No settings found. Try another keyword or select All categories.";
+  }
+  search.oninput = render;
+  category.onchange = render;
+  render();
+}
+
 async function loadSettings() {
   if (state.configLoaded) return;
   try {
     const cfg = await api("/api/config");
-    state.configLoaded = true;
     if (!$("#bt-dir").value) {
       $("#bt-dir").value = (state.view && state.view.recorder && state.view.recorder.dir)
         || (cfg.recorder && cfg.recorder.dir) || "recordings";
     }
-    const obj = (o) => Object.entries(o).map(([k, v]) => `${k}: ${v}`).join(", ");
-    const fmt = (v) => (Array.isArray(v) ? (v.length ? v.map((x) => (x && typeof x === "object" ? obj(x) : x))
-      .join(v.some((x) => x && typeof x === "object") ? "\n" : ", ") : "none")
-      : v === null ? "—" : typeof v === "object" ? obj(v) : String(v));
-    const row = ([k, v]) => {
-      const text = fmt(v);
-      return [h("dt", { text: k }), h("dd", { class: text.length > 14 || text.includes("\n") ? "wide" : null, text })];
-    };
-    replace($("#settings"), Object.entries(cfg).filter(([, sec]) => sec && typeof sec === "object").map(([name, sec]) =>
-      h("section", { class: "card" },
-        h("div", { class: "card-head" }, h("h2", { text: name })),
-        h("dl", {}, Object.entries(sec).flatMap(row)))));
-  } catch (e) { toast(`Could not load settings: ${e.message}`, true); }
+    buildSettings(cfg);
+    state.configLoaded = true;
+  } catch (e) {
+    $("#settings-status").textContent = "Settings could not be loaded. Reopen this tab to retry.";
+    toast(`Could not load settings: ${e.message}`, true);
+  }
 }
 
 // ---------------------------------------------------------------- equity
