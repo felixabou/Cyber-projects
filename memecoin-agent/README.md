@@ -661,8 +661,9 @@ automatically; `--no-browser` and `--port` change that.
 - **Overview**:
   - equity, today's PnL, realized and unrealized PnL, cash and session win rate;
   - an equity chart (1H / 24H / 7D / All) with a hover readout and a table view;
-  - open positions, with each one's current exit price, take-profit progress and liquidity change since entry, and a **Close** button;
+  - open positions, with each one's exit plan, liquidity change since entry and LarpCheck verdict; click a row for its actions (the **Agent** switch, sell 25%, 50% or all);
   - how close you are to each risk limit;
+  - live activity: the latest buys, sells, scans and warnings from the log;
   - recent trades.
 - **Scanner**: every token from the last scan, with its score, key metrics and verdict. The verdict is *Bought*, *Passed filters*, *Unsafe: …* (the RugCheck reason) or the exact filters it failed. This is the place to tune your filters.
 - **Trades**: the trade journal, with transaction links in live mode, and downloads: this session's trades, the last 1–24 hours, or all of them.
