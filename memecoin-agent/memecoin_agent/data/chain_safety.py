@@ -1,7 +1,7 @@
 """Honeypot and tax checks for tokens on chains other than Solana (copy trades, long-term holds).
 
 GMGN's token security when a GMGN key is set (it covers every chain the copy lane watches), else
-GoPlus's free token-security API (Ethereum, BSC, Base, Arbitrum...). Either one flags honeypots
+GoPlus's free token-security API (Ethereum, BSC, Base, Arbitrum, Robinhood Chain...). Either one flags honeypots
 (buys work, sells don't), high or changeable taxes, and owner powers over balances or transfers.
 """
 
@@ -21,7 +21,7 @@ log = logging.getLogger(__name__)
 
 GOPLUS = "https://api.gopluslabs.io/api/v1/token_security/{chain_id}"
 GOPLUS_CHAIN_IDS = {"ethereum": "1", "bsc": "56", "base": "8453", "arbitrum": "42161", "polygon": "137",
-                    "optimism": "10", "avalanche": "43114"}
+                    "optimism": "10", "avalanche": "43114", "robinhood": "4663"}
 MAX_TAX = 0.10
 NO_CHECK = "no honeypot check available on this chain"
 

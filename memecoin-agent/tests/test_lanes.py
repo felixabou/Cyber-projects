@@ -171,9 +171,34 @@ def test_honeypot_flags_other_chains():
     assert goplus_reasons({"is_honeypot": "0", "sell_tax": "0.01", "owner_change_balance": "1"}) == ["the owner can change balances"]
     assert gmgn_reasons({"is_honeypot": "yes"}) == ["honeypot (it can't be sold)"]
     assert gmgn_reasons({"is_honeypot": "no", "buy_tax": "0.03", "sell_tax": "0.03"}) == []
-    # A chain neither source covers: fail closed.
+    # GoPlus down: fail closed. A chain neither source covers: fail closed too, without asking anyone.
     assert ChainSafety(None, http=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(500)))).check(
         "robinhood", "0xabc").ok is False
+    asked = []
+    sui = ChainSafety(None, http=httpx.Client(transport=httpx.MockTransport(lambda r: asked.append(r) or httpx.Response(500))))
+    assert sui.check("sui", "0xabc").reasons == ["no honeypot check available on this chain"] and asked == []
+
+
+def test_robinhood_chain_is_checked_by_goplus():
+    TOKEN = "0x1FA81ddaAAc83240803B3F2d20595E40Edc1a074"
+    seen, cards = [], {}
+
+    def goplus(request):
+        seen.append(request)
+        assert request.url.host == "api.gopluslabs.io" and request.url.path == "/api/v1/token_security/4663"
+        mint = request.url.params["contract_addresses"]
+        card = cards.get(mint.lower())
+        return httpx.Response(200, json={"code": 1, "result": {mint.lower(): card} if card else {}})
+
+    cards[TOKEN.lower()] = {"is_honeypot": "0", "buy_tax": "0", "sell_tax": "0", "is_mintable": "0"}
+    cards["0xbad"] = {"is_honeypot": "1", "sell_tax": "0.99"}
+    cs = ChainSafety(None, http=httpx.Client(transport=httpx.MockTransport(goplus)))
+    clean = cs.check("robinhood", TOKEN)
+    assert clean.ok and clean.reasons == [] and seen[0].url.params["contract_addresses"] == TOKEN
+    bad = cs.check("robinhood", "0xBAD")
+    assert not bad.ok and bad.reasons == ["goplus: honeypot (it can't be sold)", "goplus: sell tax 99%"]
+    unknown = cs.check("robinhood", "0xnotindexed")  # GoPlus has no card for it: fail closed
+    assert not unknown.ok and unknown.reasons == ["no honeypot check available on this chain"]
 
 
 def test_evm_addresses_are_keyed_lowercase():

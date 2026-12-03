@@ -492,7 +492,8 @@ explicit list if you do not want wildcard discovery.
 Solana low-cap candidates must pass the wallet scan before the paid or external safety checks. They then go
 through the same profile and fake-chart checks, RugCheck, Jupiter token checks, GMGN checks when configured,
 LarpCheck, sell-back route check, and executor preflight as the other automated lanes. EVM/other-chain
-candidates use the chain-specific GMGN or GoPlus honeypot/tax check; a missing verdict fails closed. The
+candidates use the chain-specific GMGN or GoPlus honeypot/tax check (GoPlus, free, covers Ethereum, BSC, Base,
+Arbitrum, Polygon, Optimism, Avalanche and Robinhood Chain); a missing verdict fails closed. The
 paper executor can model every discovered chain. Live execution remains explicitly Solana-only until a
 chain executor is configured, so a BSC candidate is skipped rather than risking a wrong-chain swap.
 Change the thresholds or set `lowcap.enabled: false` in your config to turn this lane off.
